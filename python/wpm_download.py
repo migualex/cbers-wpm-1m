@@ -15,10 +15,9 @@ TCLT_RUNTIME = "auto"                      # Ubuntu 24.04 runtime: "auto", a pat
 OUTPUT_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm"          # final images only
 TEMP_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/wpm_tmp"    # work files (all deleted at the end)
 LOG_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/logs"        # full process log, one per image
-                                                                          # (<image name>.log); None = no logs
 
 # Region of interest: a vector file OR a center point
-ROI_FILE = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/tile_012014.gpkg"   # area polygon (or None:
+# ROI_FILE = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/tile_012014.gpkg"   # area polygon (or None:
                                            # use ROI_LAT/ROI_LON). With PROCESS_ENTIRE_TILE, every WPM
                                            # tile touching it is processed and clipped to it
 ROI_LAT = -7.641964                         
