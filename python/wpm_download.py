@@ -15,13 +15,14 @@ TCLT_RUNTIME = "auto"                      # Ubuntu 24.04 runtime: "auto", a pat
 OUTPUT_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm"          # final images only
 TEMP_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/wpm_tmp"    # work files (all deleted at the end)
 LOG_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/logs"        # full process log, one per image
+                                                                          # (<image name>.log); None = no logs
 
 # Region of interest: a vector file OR a center point
-# ROI_FILE = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/tile_012014.gpkg"   # area polygon (or None:
+ROI_FILE = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/tile_012014.gpkg"   # area polygon (or None:
                                            # use ROI_LAT/ROI_LON). With PROCESS_ENTIRE_TILE, every WPM
                                            # tile touching it is processed and clipped to it
-ROI_LAT = -7.641964                         
-ROI_LON = -63.366138                       
+ROI_LAT = -7.641964                        # 
+ROI_LON = -63.366138                       #
 ROI_SIZE_KM = 10                           # square side, 10-40 km
 PROCESS_ENTIRE_TILE = True                 # True = full tile, processed in blocks and mosaicked
 BLOCK_SIZE_KM = 30                         # full-tile block size, 10-40 km (larger = more area for band
@@ -54,7 +55,7 @@ PARALLEL_JOBS = None                       # dates (ROI mode) or blocks (full ti
 CONTRAST_STRETCH = 800
 ROI_BUFFER_KM = 2.0
 SAVE_THUMBNAILS = True
-SHOW_TCLT_OUTPUT = True
+SHOW_TCLT_OUTPUT = False                   # True = TCLT output also on screen (it always goes to the log)
 KEEP_TEMP = False
 CONTINUE_ON_ERROR = False
 
@@ -1413,11 +1414,11 @@ def run_scene(by_tile, scene_id, tag, tclt, work, threads, clip, crop, tp_tiles=
         if code == 0 or not tie_point_failure:
             break
         if i < len(ladder) - 1:
-            log("Not enough tie points; retrying with a lower threshold.")
+            log("Not enough tie points at {} (normal over water/forest); retrying with {}.".format(moravec, ladder[i + 1]))
 
     failed = [l for l in output.splitlines() if "Status:FAIL" in l]
     if code != 0 or failed:
-        if not SHOW_TCLT_OUTPUT:
+        if not SHOW_TCLT_OUTPUT and not tie_point_failure:     # real errors: show the TCLT output
             log(output, to_file=False)
         if tie_point_failure:
             raise TiePointError("Band registration failed: not enough tie points (no recognizable features).")
