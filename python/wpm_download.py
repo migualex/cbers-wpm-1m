@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""WPM 1-meter spatial resolution (CBERS-4A) - standalone script for Linux / Brazil Data Cube.
-
+"""
 Usage:
     python wpm_bdc.py check      # verify Python libraries, TCLT, resources and network
     python wpm_bdc.py search     # list scenes for the ROI and date range
     python wpm_bdc.py process    # process the selected scenes
-
-Author: Miguel Alexandre da Cunha
 """
 
 # =============================== CONFIGURATION ===============================
@@ -14,28 +11,40 @@ Author: Miguel Alexandre da Cunha
 TCLT_HOME = "/home/jovyan/tclt"            # folder containing bin/ lib/ share/
 TCLT_EXE = None                            # None = TCLT_HOME/bin/tclt_exe
 TCLT_RUNTIME = "auto"                      # Ubuntu 24.04 runtime: "auto", a path, or None
-
-OUTPUT_DIR = "/home/jovyan/wpm_output"     # final images only
-TEMP_DIR = "/home/jovyan/wpm_tmp"          # work files and thumbnails (cleaned after each date)
+                                           
+OUTPUT_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm"          # final images only
+TEMP_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/wpm_tmp"    # work files (all deleted at the end)
+LOG_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/logs"        # full process log, one per image
+                                                                          # (<image name>.log); None = no logs
 
 # Region of interest: a vector file OR a center point
-ROI_FILE = None                            # e.g. "/home/jovyan/rois/pantanal.gpkg"
-ROI_LAT = -17.5
-ROI_LON = -56.9
+ROI_FILE = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/tile_012014.gpkg"   # area polygon (or None:
+                                           # use ROI_LAT/ROI_LON). With PROCESS_ENTIRE_TILE, every WPM
+                                           # tile touching it is processed and clipped to it
+ROI_LAT = -7.641964                         
+ROI_LON = -63.366138                       
 ROI_SIZE_KM = 10                           # square side, 10-40 km
-PROCESS_ENTIRE_TILE = False                # True = full tile, processed in blocks and mosaicked
-BLOCK_SIZE_KM = 20                         # full-tile block size, 10-40 km
+PROCESS_ENTIRE_TILE = True                 # True = full tile, processed in blocks and mosaicked
+BLOCK_SIZE_KM = 30                         # full-tile block size, 10-40 km (larger = more area for band
+                                           # registration). None = automatic: smaller blocks in parallel
 
-DATE_START = "2025-07-01"                  # YYYY-MM-DD; None = 60 days before DATE_END
-DATE_END = "2025-08-31"                    # YYYY-MM-DD; None = today
+# When band registration finds no tie points: retry with the tie points searched in a larger area
+# (reaching into neighbouring tiles of the same date if needed). Only the tie-point search grows:
+# the image itself is still processed and cropped to the original block/ROI.
+EXPAND_ON_FAIL = True
+EXPAND_KM = None                           # growth per attempt; None = ROI_SIZE_KM
+EXPAND_STEPS = 2                           # extra attempts (area + 1x, + 2x EXPAND_KM)
 
-SCENE_IDS = []                             # [] = choose interactively; or list of scene IDs
+DATE_START = "2026-07-01"                  # YYYY-MM-DD; None = 60 days before DATE_END
+DATE_END = "2026-07-31"                    # YYYY-MM-DD; None = today
+
+SCENE_IDS = []                             # [] = ask | list of IDs | "all" | "latest" / "earliest" (one per tile)
 
 GENERATE_RGB = True                        # 8-bit RGB
 GENERATE_NRGB = False                      # int16 NIR/R/G/B
 OUTPUT_FORMAT = "JP2"                      # "JP2" or "TIFF"
 LOSSLESS = True                            # JP2 only
-JP2_QUALITY = 100                          # JP2 only, when LOSSLESS = False
+JP2_QUALITY = 100                          # when LOSSLESS = False
 OUTPUT_CRS = None                          # None = scene CRS; e.g. "EPSG:4674"
 
 # Performance (None = auto-detect from the machine/container limits)
@@ -68,8 +77,10 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
+from concurrent.futures import as_completed, wait, FIRST_COMPLETED, CancelledError
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -199,7 +210,12 @@ MIN_COVERAGE = 0.98
 ROI_SIZE_RANGE_KM = (10, 40)
 PAN_PIXEL_M2 = 4.0                           # BAND0 (pan) is 2 m
 RAM_BYTES_PER_PAN_PIXEL = 24                 # peak RAM of band preparation per pan pixel
-DISK_BYTES_PER_PAN_PIXEL = 4 * 5 * 25        # TCLT temporary files (conservative)
+TCLT_RAM_BYTES_PER_PAN_PIXEL = 256           # peak RAM of one TCLT run (BDC: two 30 km blocks fit in
+                                             # 181 GB, three were killed by the OOM killer)
+TP_RAM_BYTES_PER_PAN_PIXEL = 48              # extra RAM per pan pixel of a grown tie-point area
+DISK_BYTES_PER_PAN_PIXEL = 480              # TCLT temporary files (~400 measured on BDC + 20% margin)
+TP_DISK_BYTES_PER_PAN_PIXEL = 72            # extra tie-point area: pan clip + 3 restored bands (+20%)
+TP_BANDS = (0, 4, 2)                        # bands used by the tie-point locators
 THREADS_PER_DATE_MIN = 8
 EXPORT_BLOCK_ROWS = 1024
 PCA_DIRECT_MATRIX = ("0.56744643403671413;0.51869586796396927;0.45771024318085091;0.4466099801207401;"
@@ -210,6 +226,10 @@ PCA_DIRECT_MATRIX = ("0.56744643403671413;0.51869586796396927;0.4577102431808509
 
 class PipelineError(Exception):
     pass
+
+
+class TiePointError(PipelineError):
+    """Band registration found no tie points (e.g. only water or dense forest)."""
 
 
 class Cancelled(Exception):
@@ -224,15 +244,183 @@ _GEO_LOCK = threading.Lock()            # geopandas/pyproj calls from worker thr
 CANCEL = threading.Event()
 _PROCS = set()                          # running TCLT processes
 _WORK_DIRS = set()                      # temp dirs to clean on interrupt
+_TCLT_TMPS = set()                      # TerraLib temp folders of running TCLT processes
 
 
-def log(*args):
+class RamBudget:
+    """TCLT runs reserve their estimated RAM before starting and wait while it is not available, so
+    parallel blocks, retries and neighbour runs never add up to more than the machine has."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.total, self.used = None, 0.0
+
+    def reset(self, total_gb):
+        with self.cond:
+            self.total, self.used = total_gb, 0.0
+
+    def reserve(self, gb):
+        with self.cond:
+            if self.total is None:
+                self.total = detect_ram_gb() * 0.9
+            gb = min(gb, self.total)                       # a run larger than the budget runs alone
+            waited = False
+            while self.used + gb > self.total + 1e-6:
+                if not waited:
+                    log("  Waiting for RAM (~{:.0f} GB needed, {:.0f} of {:.0f} GB in use)".format(
+                        gb, self.used, self.total))
+                    waited = True
+                self.cond.wait(30)
+                check_cancel()
+            self.used += gb
+            return gb
+
+    def release(self, gb):
+        with self.cond:
+            self.used = max(0.0, self.used - gb)
+            self.cond.notify_all()
+
+
+RAM_BUDGET = RamBudget()
+_RAM_STATS = []                         # (peak RAM bytes, pan pixels) of completed TCLT runs
+_SELECTED_IDS = set()                   # scenes selected in this run
+_TP_FAILED = {}                         # TCLT analysis tag -> tie-point attempts that already failed
+
+
+class ThreadPoolExecutor(_ThreadPoolExecutor):
+    """Worker threads inherit the caller's log tag and log file."""
+
+    def submit(self, fn, *args, **kwargs):
+        tag, key = getattr(_TLS, "tag", None), getattr(_TLS, "log_key", None)
+
+        def run(*a, **k):
+            _TLS.tag, _TLS.log_key = tag, key
+            return fn(*a, **k)
+        return super().submit(run, *args, **kwargs)
+
+
+def log(*args, to_file=True):
     stamp = datetime.now().strftime("%H:%M:%S")
     tag = getattr(_TLS, "tag", None)
     prefix = "[{}]{} ".format(stamp, " [{}]".format(tag) if tag else "")
+    lines = [prefix + line for line in " ".join(str(a) for a in args).splitlines() or [""]]
     with _PRINT_LOCK:
-        for line in " ".join(str(a) for a in args).splitlines() or [""]:
-            print(prefix + line, flush=True)
+        for line in lines:
+            print(line, flush=True)
+    if to_file:
+        _log_record(lines, getattr(_TLS, "log_key", None))
+
+
+# Process logs: every line of a `process` run goes to LOG_DIR/<image name>.log of the image it belongs
+# to (lines not tied to one image - settings, scene list, resources, summary - go to every log).
+# Lines are written as they happen, so the log is there even if the run is killed.
+_LOG = {"active": False, "files": {}, "names": {}, "start": {}, "global": [], "failed": False}
+_LOG_LOCK = threading.Lock()
+LOGGED_SETTINGS = ("TCLT_HOME", "OUTPUT_DIR", "TEMP_DIR", "ROI_FILE", "ROI_LAT", "ROI_LON", "ROI_SIZE_KM",
+                   "PROCESS_ENTIRE_TILE", "BLOCK_SIZE_KM", "DATE_START", "DATE_END", "SCENE_IDS", "EXPAND_ON_FAIL",
+                   "EXPAND_KM", "EXPAND_STEPS", "OUTPUT_FORMAT")
+
+
+def start_logs():
+    with _LOG_LOCK:
+        _LOG.update(active=bool(LOG_DIR), files={}, names={}, start={}, failed=False, started=datetime.now())
+        _LOG["global"] = []
+
+
+def _log_path(key):
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(_LOG["names"].get(key, key)))
+    return os.path.join(make_dir(full_path(LOG_DIR), "LOG_DIR"), name + ".log")
+
+
+def _log_file(key):
+    f = _LOG["files"].get(key)
+    if f is None:
+        f = open(_log_path(key), "w", encoding="utf-8")
+        f.write("WPM 1 m - process log\n")
+        f.write("Started: {}\n".format(_LOG["started"].strftime("%Y-%m-%d %H:%M:%S")))
+        f.write("Script: {}\n".format(os.path.abspath(globals().get("__file__", "wpm_bdc.py"))))
+        for name in LOGGED_SETTINGS:
+            f.write("  {} = {!r}\n".format(name, globals().get(name)))
+        f.write("\n".join([""] + _LOG["global"] + [""]))
+        _LOG["files"][key] = f
+        _LOG["start"][key] = len(_LOG["global"])
+    return f
+
+
+def _log_record(lines, key):
+    if not _LOG["active"]:
+        return
+    with _LOG_LOCK:
+        try:
+            if key is None:
+                _LOG["global"].extend(lines)
+            else:
+                f = _log_file(key)
+                f.write("\n".join(lines) + "\n")
+                f.flush()
+        except Exception as exc:                 # a log problem must never stop the processing
+            if not _LOG["failed"]:
+                _LOG["failed"] = True
+                with _PRINT_LOCK:
+                    print("WARNING: cannot write the process log ({})".format(exc), flush=True)
+
+
+def log_detail(title, text):
+    """Long text (TCLT output) for the process log only."""
+    _log_record(["---- {} ----".format(title)] + text.splitlines() + ["---- end of {} ----".format(title)],
+                getattr(_TLS, "log_key", None))
+
+
+def set_log_name(name):
+    """Name the current unit's log after its image (ROI mode: known only once the scenes are read)."""
+    key = getattr(_TLS, "log_key", None)
+    if key is None or not _LOG["active"]:
+        return
+    with _LOG_LOCK:
+        try:
+            if key in _LOG["files"]:
+                old = _log_path(key)
+                _LOG["files"].pop(key).close()
+                _LOG["names"][key] = name
+                os.replace(old, _log_path(key))
+                _LOG["files"][key] = open(_log_path(key), "a", encoding="utf-8")
+            else:
+                _LOG["names"][key] = name
+        except OSError:
+            pass
+
+
+def close_logs():
+    """End of `process`: add the run summary to every log and close them."""
+    if not _LOG["active"]:
+        return
+    with _LOG_LOCK:
+        _LOG["active"] = False
+        try:
+            if not _LOG["files"] and _LOG["global"]:          # stopped before any image: one run log
+                _LOG["names"]["run"] = "process_" + _LOG["started"].strftime("%Y%m%d_%H%M%S")
+                _log_file("run")
+            for key, f in _LOG["files"].items():
+                rest = _LOG["global"][_LOG["start"][key]:]
+                f.write("\n".join(["", "---- end of run ----"] + rest + [""]))
+                f.close()
+        except Exception:
+            pass
+        _LOG["files"] = {}
+
+
+class log_key:
+    """with log_key(key): lines logged inside go to that unit's log."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def __enter__(self):
+        self.old = getattr(_TLS, "log_key", None)
+        _TLS.log_key = self.key
+
+    def __exit__(self, *exc):
+        _TLS.log_key = self.old
 
 
 def check_cancel():
@@ -255,16 +443,96 @@ def full_path(path):
     return os.path.abspath(os.path.expanduser(path))
 
 
-def output_dir():
-    path = full_path(OUTPUT_DIR)
-    os.makedirs(path, exist_ok=True)
+def make_dir(path, setting):
+    """Create the configured folder, but only inside a folder that already exists (or inside OUTPUT_DIR):
+    a mistyped path to a mounted volume must not silently fill another disk."""
+    if not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if not os.path.isdir(parent) and parent != full_path(OUTPUT_DIR):
+            raise PipelineError("{}: folder '{}' does not exist. Check the path (full path, e.g. /home/jovyan/...)."
+                                .format(setting, parent))
+        os.makedirs(path, exist_ok=True)
     return path
+
+
+def output_dir():
+    return make_dir(full_path(OUTPUT_DIR), "OUTPUT_DIR")
+
+
+def temp_base():
+    """TEMP_DIR itself (holds this run's folder and the search thumbnails)."""
+    path = full_path(TEMP_DIR or os.path.join(tempfile.gettempdir(), "wpm_tmp"))
+    if os.path.dirname(path) == full_path(OUTPUT_DIR):
+        output_dir()
+    return make_dir(path, "TEMP_DIR")
+
+
+_RUN_DIR = None
+_RUN_LOCK = threading.Lock()
+LEGACY_TEMP_PREFIXES = ("wpm_", "tile_", "plan_", "search_")
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def clean_stale_temp(base):
+    """Remove leftovers of earlier runs that were killed or crashed (never those of a running process)."""
+    sys_tmp = tempfile.gettempdir()
+    for name in os.listdir(sys_tmp):
+        m = re.match(r"wpm_tclt_(\d+)_", name)
+        if m and int(m.group(1)) != os.getpid() and not _pid_alive(int(m.group(1))):
+            shutil.rmtree(os.path.join(sys_tmp, name), ignore_errors=True)
+    keep = full_path(OUTPUT_DIR)
+    for name in os.listdir(base):
+        path = os.path.join(base, name)
+        if not os.path.isdir(path) or keep == path or keep.startswith(path + os.sep):
+            continue
+        m = re.match(r"run_(\d+)_", name)
+        if m:
+            stale = int(m.group(1)) != os.getpid() and not _pid_alive(int(m.group(1)))
+        else:                                    # folders left by older versions of this script
+            stale = name.startswith(LEGACY_TEMP_PREFIXES) and time.time() - os.path.getmtime(path) > 6 * 3600
+        if stale:
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def temp_root():
-    path = full_path(TEMP_DIR or os.path.join(tempfile.gettempdir(), "wpm_tmp"))
-    os.makedirs(path, exist_ok=True)
-    return path
+    """This run's private temporary folder inside TEMP_DIR (deleted when the run ends)."""
+    global _RUN_DIR
+    with _RUN_LOCK:
+        if _RUN_DIR is None or not os.path.isdir(_RUN_DIR):
+            base = temp_base()
+            clean_stale_temp(base)
+            _RUN_DIR = os.path.join(base, "run_{}_{}".format(os.getpid(), datetime.now().strftime("%Y%m%d%H%M%S")))
+            os.makedirs(_RUN_DIR, exist_ok=True)
+        return _RUN_DIR
+
+
+def cleanup_temp(remove_thumbnails):
+    """End of run: delete this run's folder, the thumbnails (after processing) and TEMP_DIR if empty."""
+    global _RUN_DIR
+    if KEEP_TEMP:
+        if _RUN_DIR:
+            log("Temporary files kept (KEEP_TEMP = True): {}".format(_RUN_DIR))
+        return
+    with _RUN_LOCK:
+        if _RUN_DIR:
+            shutil.rmtree(_RUN_DIR, ignore_errors=True)
+            _RUN_DIR = None
+    base = full_path(TEMP_DIR or os.path.join(tempfile.gettempdir(), "wpm_tmp"))
+    if remove_thumbnails:
+        shutil.rmtree(os.path.join(base, "thumbnails"), ignore_errors=True)
+    try:
+        os.rmdir(base)                           # only if nothing else is left in it
+    except OSError:
+        pass
 
 
 # ------------------------------------------------------------------------ TCLT
@@ -418,6 +686,21 @@ def run_tclt(tclt, project_file, work_dir, log_file, threads):
     cmd, env = tclt_command(tclt, tclt.exe, ["--threads_number={}".format(int(threads)),
                                              "--project_file_name={}".format(project_file),
                                              "--output_directory={}".format(work_dir)])
+    # TerraLib temporary files: each TCLT run gets its own folder inside this run's TEMP_DIR folder
+    # (same large disk as the work files), deleted when TCLT ends.
+    tclt_tmp = tempfile.mkdtemp(prefix="wpm_tclt_{}_".format(os.getpid()), dir=temp_root())
+    _TCLT_TMPS.add(tclt_tmp)
+    for key in ("TMPDIR", "TMP", "TEMP", "CPL_TMPDIR"):
+        env[key] = tclt_tmp
+    try:
+        return _run_tclt_process(cmd, env, work_dir, log_file)
+    finally:
+        if not KEEP_TEMP:
+            shutil.rmtree(tclt_tmp, ignore_errors=True)
+        _TCLT_TMPS.discard(tclt_tmp)
+
+
+def _run_tclt_process(cmd, env, work_dir, log_file):
     check_cancel()
     proc = subprocess.Popen(cmd, cwd=work_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
@@ -425,6 +708,16 @@ def run_tclt(tclt, project_file, work_dir, log_file, threads):
     _PROCS.add(proc)
     if CANCEL.is_set():                 # stop requested while this process was starting
         stop_everything()
+    peak = {"bytes": 0}
+
+    def watch_ram():                    # VmHWM = peak resident memory of the TCLT process
+        while proc.poll() is None:
+            status = _read("/proc/{}/status".format(proc.pid)) or ""
+            m = re.search(r"VmHWM:\s+(\d+) kB", status)
+            if m:
+                peak["bytes"] = max(peak["bytes"], int(m.group(1)) * 1024)
+            time.sleep(2)
+    threading.Thread(target=watch_ram, daemon=True).start()
     try:
         with open(log_file, "w", encoding="utf-8") as lf:
             for line in proc.stdout:
@@ -434,6 +727,7 @@ def run_tclt(tclt, project_file, work_dir, log_file, threads):
         proc.wait()
     finally:
         _PROCS.discard(proc)
+        _TLS.tclt_peak = peak["bytes"]
     check_cancel()
     with open(log_file, encoding="utf-8", errors="replace") as f:
         return proc.returncode, f.read()
@@ -450,8 +744,11 @@ def _vertex(name, vtype, resources=(), connections=(), params=(), extra=()):
     return "\n".join(lines + ["  VERTICE_END"])
 
 
-def write_tclt_project(path, bands, roi_path, analysis, moravec):
-    """TCLT graph: clip -> restoration -> tie points + registration -> PCA fusion -> contrast."""
+def write_tclt_project(path, bands, roi_path, analysis, moravec, tp=None):
+    """TCLT graph: clip -> restoration -> tie points + registration -> PCA fusion -> contrast.
+    tp = ({band: path}, clip_path): the tie points are located on these bands (a larger area, same
+    restoration and locator parameters) and applied to the registration of `bands`. Without tp the
+    graph is the standard one."""
     cs = CONTRAST_STRETCH
     uri = lambda p: "file://" + p
     sensors = {4: ("CBERS_4_MUX", 8), 3: ("CBERS_4_MUX", 7), 2: ("CBERS_4_MUX", 6),
@@ -483,9 +780,26 @@ def write_tclt_project(path, bands, roi_path, analysis, moravec):
                   params=[("SENSOR_TYPE", sensors[b][0]), ("SENSOR_BAND_DESIGNATIONS", sensors[b][1]),
                           ("RASTER_BANDS", 0), ("SAMPLING_FACTOR", "SAMPLING_FACTOR_1_BY_2")]) for b in order]
 
+    src = "restore_B{}_vertice"
+    if tp:
+        v.append(_vertex("POLYGONS_TP_vertice", "URI", resources=[("vector resource tp", "URI_ALIAS")],
+                         params=[("OUTPUT_TYPE", "VECTOR_URI_IO_TYPE")]))
+        for b in TP_BANDS:
+            v.append(_vertex("RASTER_TP_B_{}ToClip_vertice".format(b), "URI",
+                             resources=[("raster resource TP_B_{}".format(b), "URI_ALIAS")],
+                             params=[("OUTPUT_TYPE", "RASTER_URI_IO_TYPE")]))
+            v.append(_vertex("Clipped_by_polygons_TP_imageB_{}_vertice".format(b), "RASTERCLIPPING",
+                             connections=[("RASTER_TP_B_{}ToClip_vertice".format(b), "RASTER"),
+                                          ("POLYGONS_TP_vertice", "POLYGONS")]))
+            v.append(_vertex("restore_TP_B{}_vertice".format(b), "RASTER_RESTORATION",
+                             connections=[("Clipped_by_polygons_TP_imageB_{}_vertice".format(b), "INPUT_RASTER")],
+                             params=[("SENSOR_TYPE", sensors[b][0]), ("SENSOR_BAND_DESIGNATIONS", sensors[b][1]),
+                                     ("RASTER_BANDS", 0), ("SAMPLING_FACTOR", "SAMPLING_FACTOR_1_BY_2")]))
+        src = "restore_TP_B{}_vertice"
+
     def tie_points(b):
         return _vertex("TiePointsB{}_Vertice".format(b), "TPLOCATOR",
-                       connections=[("restore_B0_vertice", "INPUT_1"), ("restore_B{}_vertice".format(b), "INPUT_2")],
+                       connections=[(src.format(0), "INPUT_1"), (src.format(b), "INPUT_2")],
                        params=tie_point_params)
 
     def register(b, tp):
@@ -535,7 +849,11 @@ def write_tclt_project(path, bands, roi_path, analysis, moravec):
     context = ["CONTEXT_START", '  CONTEXT_NAME "Context_Name_1"']
     context += ['  RESOURCE_URI "raster resource B_{}" "{}"'.format(b, uri(bands[b])) for b in range(5)]
     context += ['  RESOURCE_URI "vector resource 2" "{}"'.format(uri(roi_path)),
-                '  RESOURCE_URI "vector resource 3" "{}"'.format(uri(roi_path)), "CONTEXT_END"]
+                '  RESOURCE_URI "vector resource 3" "{}"'.format(uri(roi_path))]
+    if tp:
+        context += ['  RESOURCE_URI "raster resource TP_B_{}" "{}"'.format(b, uri(tp[0][b])) for b in TP_BANDS]
+        context += ['  RESOURCE_URI "vector resource tp" "{}"'.format(uri(tp[1]))]
+    context += ["CONTEXT_END"]
     text = "\n".join(context) + "\n\nGRAPH_START\n  GRAPH_NAME \"Graph_Name_1\"\n\n" + "\n\n".join(v)
     text += '\n\nGRAPH_END\n\nPROJECT_START\n  PROJECT_NAME "Proj_1"\n'
     text += '  ANALYSIS "{}" "Context_Name_1" "Graph_Name_1"\nPROJECT_END\n'.format(analysis)
@@ -640,35 +958,81 @@ def vsi(href):
     return "/vsicurl/" + href if href.startswith(("http://", "https://")) else href
 
 
-def search_scenes():
-    start, end = date_range()
-    work = tempfile.mkdtemp(prefix="search_", dir=temp_root())
-    try:
-        roi, _, _ = load_roi(work)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-    roi84 = roi.to_crs(4326)
-    area = unary_union(list(roi84.geometry))
-    minx, miny, maxx, maxy = roi84.total_bounds
+TRANSIENT_RETRIES = 3
 
-    log("Searching {} from {} to {}...".format(COLLECTION, start, end))
+
+def with_retries(fn, what):
+    """Run fn(); retry transient failures (network/read errors) a few times before giving up."""
+    for attempt in range(1, TRANSIENT_RETRIES + 1):
+        try:
+            return fn()
+        except (Cancelled, PipelineError, KeyboardInterrupt):
+            raise
+        except Exception as exc:
+            if attempt == TRANSIENT_RETRIES or CANCEL.is_set():
+                raise
+            log("  {} failed ({}); retrying in {}s...".format(what, str(exc)[:120], 5 * attempt))
+            time.sleep(5 * attempt)
+
+
+def stac_search(start, end, bbox):
+    """All STAC items of the collection between two dates (YYYY-MM-DD) intersecting a lon/lat bbox."""
     url = STAC_URL.rstrip("/") + "/search"
     params = {"collections": COLLECTION, "datetime": "{}T00:00:00Z/{}T23:59:59Z".format(start, end),
-              "bbox": "{},{},{},{}".format(minx, miny, maxx, maxy), "limit": 100}
+              "bbox": "{},{},{},{}".format(*bbox), "limit": 100}
     features = []
-    for _ in range(50):
-        resp = requests.get(url, params=params, headers={"Accept": "application/json"}, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
+    for _ in range(200):
+        def get(url=url, params=params):
+            resp = requests.get(url, params=params, headers={"Accept": "application/json"}, timeout=60)
+            resp.raise_for_status()
+            return resp.json()
+        data = with_retries(get, "STAC search")
         features += data.get("features", [])
         nxt = next((l for l in data.get("links", []) if l.get("rel") == "next" and l.get("method", "GET") == "GET"), None)
         if not nxt or not data.get("features"):
             break
         url, params = nxt["href"], None
+    return features
 
+
+_ROI_POLYGON = {}
+
+
+def roi_polygon():
+    """ROI_FILE as one lon/lat polygon (cached), or None when no file is set."""
+    roi_file = globals().get("ROI_FILE")
+    if not roi_file:
+        return None
+    path = full_path(roi_file)
+    with _GEO_LOCK:
+        if path not in _ROI_POLYGON:
+            if not os.path.isfile(path):
+                raise PipelineError("ROI_FILE not found: {}".format(path))
+            gdf = gpd.read_file(path)
+            if gdf.crs is None:
+                raise PipelineError("ROI_FILE has no CRS.")
+            gdf = gdf[gdf.geometry.notnull()]
+            _ROI_POLYGON[path] = unary_union(list(gdf.to_crs(4326).geometry.buffer(0)))
+        return _ROI_POLYGON[path]
+
+
+def search_scenes():
+    start, end = date_range()
+    if PROCESS_ENTIRE_TILE and roi_polygon() is not None:
+        area = roi_polygon()                     # biome/area mode: tiles touching the polygon
+        log("Area: {}".format(full_path(ROI_FILE)))
+    else:
+        work = tempfile.mkdtemp(prefix="search_", dir=temp_root())
+        try:
+            roi, _, _ = load_roi(work)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        area = unary_union(list(roi.to_crs(4326).geometry))
+
+    log("Searching {} from {} to {}...".format(COLLECTION, start, end))
     t0 = datetime.strptime(start, "%Y-%m-%d")
     scenes = []
-    for it in features:
+    for it in stac_search(start, end, area.bounds):
         day = date_of(it)
         if not day or not shape(it["geometry"]).intersects(area):
             continue
@@ -678,8 +1042,36 @@ def search_scenes():
                        "days": (datetime.strptime(day, "%Y-%m-%d") - t0).days,
                        "thumbnail": thumbnail_of(it), "item": it})
     scenes.sort(key=lambda s: (s["date"], s["tile"] or ""))
-    log("{} scene(s) intersect the ROI.".format(len(scenes)))
+    log("{} scene(s) intersect the {}.".format(len(scenes), "area" if PROCESS_ENTIRE_TILE and ROI_FILE else "ROI"))
     return scenes
+
+
+_DAY_CACHE = {}
+_DAY_LOCK = threading.Lock()
+
+
+def same_date_features(day, bounds):
+    """STAC items of one date around `bounds` (cached: blocks of a tile share one query)."""
+    with _DAY_LOCK:
+        cached = _DAY_CACHE.get(day)
+        if cached and box(*cached[0]).contains(box(*bounds)):
+            return cached[1]
+    wide = (bounds[0] - 1.0, bounds[1] - 1.0, bounds[2] + 1.0, bounds[3] + 1.0)
+    features = stac_search(day, day, wide)
+    with _DAY_LOCK:
+        _DAY_CACHE[day] = (wide, features)
+    return features
+
+
+def same_date_tiles(day, area, keep):
+    """Scenes of date `day` intersecting `area` (lon/lat geometry), one per tile.
+    Tiles already in `keep` ({tile: item}) keep their scene."""
+    tiles = dict(keep)
+    for it in sorted(same_date_features(day, area.bounds), key=lambda i: i["id"]):
+        tile = tile_of(it)
+        if tile and tile not in tiles and date_of(it) == day and shape(it["geometry"]).intersects(area):
+            tiles[tile] = it
+    return tiles
 
 
 def sun_elevation(item):
@@ -703,14 +1095,16 @@ def sun_elevation(item):
 # -------------------------------------------------------------------- pipeline
 
 def crop_band(href, roi):
-    with rasterio.Env(**REMOTE_ENV), rasterio.open(vsi(href)) as src:
-        nodata = src.nodata if src.nodata is not None else 0
-        with _GEO_LOCK:
-            geoms = [mapping(g) for g in roi.to_crs(src.crs).geometry]
-        data, transform = rio_mask(src, geoms, crop=True, filled=False, all_touched=True)
-        profile = src.profile.copy()
-    profile.update(height=data.shape[1], width=data.shape[2], transform=transform, nodata=nodata)
-    return data, profile
+    def read():
+        with rasterio.Env(**REMOTE_ENV), rasterio.open(vsi(href)) as src:
+            nodata = src.nodata if src.nodata is not None else 0
+            with _GEO_LOCK:
+                geoms = [mapping(g) for g in roi.to_crs(src.crs).geometry]
+            data, transform = rio_mask(src, geoms, crop=True, filled=False, all_touched=True)
+            profile = src.profile.copy()
+        profile.update(height=data.shape[1], width=data.shape[2], transform=transform, nodata=nodata)
+        return data, profile
+    return with_retries(read, "Reading " + os.path.basename(href))
 
 
 def merge_crops(crops):
@@ -741,7 +1135,16 @@ def merge_crops(crops):
                 ds.write(data)
             mem_files.append(mf)
             datasets.append(mf.open())
-        merged, transform = rio_merge(datasets, nodata=datasets[0].nodata)
+        # keep the first (primary) tile's pixel grid: snap the union bounds outward onto it
+        ref = datasets[0]
+        rx, ry = ref.res
+        def grow(distance, step):
+            return max(0, math.ceil(round(distance / step, 6))) * step
+        left = ref.bounds.left - grow(ref.bounds.left - min(d.bounds.left for d in datasets), rx)
+        top = ref.bounds.top + grow(max(d.bounds.top for d in datasets) - ref.bounds.top, ry)
+        right = ref.bounds.right + grow(max(d.bounds.right for d in datasets) - ref.bounds.right, rx)
+        bottom = ref.bounds.bottom - grow(ref.bounds.bottom - min(d.bounds.bottom for d in datasets), ry)
+        merged, transform = rio_merge(datasets, bounds=(left, bottom, right, top), res=(rx, ry), nodata=ref.nodata)
         profile = datasets[0].profile.copy()
         profile.update(height=merged.shape[1], width=merged.shape[2], transform=transform)
         return merged, profile
@@ -763,8 +1166,11 @@ def finish_band(band, crops, work_dir, scene_id, cos_az, threads):
     for r in range(0, out.shape[0], 2048):      # float64 division in row chunks: exact, low RAM
         out[r:r + 2048] = (out[r:r + 2048] / np.float64(cos_az)).astype("float32")
     t = profile["transform"]
-    profile.update(count=1, dtype="float32", driver="GTiff", compress="zstd", zstd_level=1, predictor=3,
-                   tiled=True, blockxsize=512, blockysize=512, num_threads=max(1, threads), BIGTIFF="YES",
+    # Uncompressed, in strips: TerraLib reads the bands row by row; with compressed 512x512 tiles it
+    # decompressed the same tiles over and over on wide (pan) bands. Pixel values are unchanged.
+    for key in ("compress", "predictor", "blockxsize", "blockysize", "zstd_level", "zlevel", "num_threads"):
+        profile.pop(key, None)
+    profile.update(count=1, dtype="float32", driver="GTiff", tiled=False, BIGTIFF="IF_SAFER",
                    nodata=nodata, transform=Affine(t.a, t.b, t.c - t.a * 0.75, t.d, t.e, t.f + t.a * 0.75))
     path = os.path.join(work_dir, "{}_BAND{}.tif".format(scene_id, band))
     with rasterio.open(path, "w", **profile) as dst:
@@ -775,19 +1181,21 @@ def finish_band(band, crops, work_dir, scene_id, cos_az, threads):
     return path
 
 
-def prepare_bands(by_tile, roi, work_dir, scene_id, cos_az, threads):
-    """Read the 5 bands of every tile in parallel (network I/O), then finish each band in its own thread."""
-    tiles = sorted(by_tile)
-    keys = [(b, t) for b in range(5) for t in tiles]
+def prepare_bands(by_tile, roi, work_dir, scene_id, cos_az, threads, bands=range(5)):
+    """Read the bands of every tile in parallel (network I/O), then finish each band in its own thread.
+    Returns {band: path}."""
+    tiles = list(by_tile)                  # primary tile(s) first: they define the pixel grid
+    bands = list(bands)
+    keys = [(b, t) for b in bands for t in tiles]
     with ThreadPoolExecutor(min(len(keys), max(4, threads))) as ex:
         futures = {k: ex.submit(crop_band, band_href(by_tile[k[1]], k[0]), roi) for k in keys}
         crops = {k: f.result() for k, f in futures.items()}
     check_cancel()
     log("  Bands downloaded ({} reads)".format(len(keys)))
-    with ThreadPoolExecutor(5) as ex:
-        futures = [ex.submit(finish_band, b, [crops.pop((b, t)) for t in tiles], work_dir, scene_id, cos_az, threads)
-                   for b in range(5)]
-        return [f.result() for f in futures]
+    with ThreadPoolExecutor(len(bands)) as ex:
+        futures = {b: ex.submit(finish_band, b, [crops.pop((b, t)) for t in tiles], work_dir, scene_id, cos_az, threads)
+                   for b in bands}
+        return {b: f.result() for b, f in futures.items()}
 
 
 def find_output(work_dir, vertex):
@@ -856,6 +1264,14 @@ def build_products(work_dir, roi_path, threads):
     return {k: path for k, (path, _) in targets.items()}
 
 
+def remove_partial(path):
+    for p in (path, path + ".aux.xml"):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def export(tmp_path, dst_path, threads):
     """Final image: optional reprojection, then JP2 (lossless/lossy) or GeoTIFF (ZSTD).
     JP2 keeps nodata=0 in its .aux.xml sidecar (JPEG2000 cannot store nodata itself)."""
@@ -875,11 +1291,16 @@ def export(tmp_path, dst_path, threads):
                         rasterio.shutil.copy(source, dst_path, driver="JP2OpenJPEG", **opts)
                     return dst_path
                 except Exception as exc:
+                    remove_partial(dst_path)
                     log("  JP2 unavailable ({}); writing GeoTIFF.".format(exc))
             dst_path = os.path.splitext(dst_path)[0] + ".tif"
-            with rasterio.Env(GDAL_PAM_ENABLED="NO"):
-                rasterio.shutil.copy(source, dst_path, driver="GTiff", COMPRESS="ZSTD", ZSTD_LEVEL=9, PREDICTOR=2,
-                                     TILED="YES", BIGTIFF="IF_SAFER", NUM_THREADS=str(max(1, threads)))
+            try:
+                with rasterio.Env(GDAL_PAM_ENABLED="NO"):
+                    rasterio.shutil.copy(source, dst_path, driver="GTiff", COMPRESS="ZSTD", ZSTD_LEVEL=9, PREDICTOR=2,
+                                         TILED="YES", BIGTIFF="IF_SAFER", NUM_THREADS=str(max(1, threads)))
+            except BaseException:
+                remove_partial(dst_path)
+                raise
             return dst_path
         finally:
             if source is not src:
@@ -929,12 +1350,28 @@ def footprint_of(by_tile):
     return unary_union([shape(it["geometry"]) for it in by_tile.values()])
 
 
-def run_scene(by_tile, scene_id, tag, tclt, work, threads, clip, crop):
+def write_clip_in_raster_crs(clip, raster_path, path):
+    """Clip polygon for TCLT in the same CRS as the bands (densified so its edges keep their shape),
+    so TerraLib does not have to reproject while clipping."""
+    with rasterio.open(raster_path) as src:
+        raster_crs = src.crs
+    with _GEO_LOCK:
+        if clip.crs == raster_crs:                        # already in the bands' CRS: same polygon as before
+            clip.to_file(path, driver="GPKG")
+            return
+        step = 0.0005 if clip.crs.is_geographic else 50.0
+        dense = clip.copy()
+        dense["geometry"] = dense.geometry.segmentize(step)
+        dense.to_crs(raster_crs).to_file(path, driver="GPKG")
+
+
+def run_scene(by_tile, scene_id, tag, tclt, work, threads, clip, crop, tp_tiles=None, tp_area=None,
+              ladder=None, info=None):
     """Bands -> TCLT -> products. `clip` (GeoDataFrame) limits what TCLT processes,
-    `crop` is the final extent. Returns {kind: temporary GeoTIFF}."""
+    `crop` is the final extent. With `tp_area`, the tie points are searched there (bands of `tp_tiles`)
+    instead of inside `clip`. Returns {kind: temporary GeoTIFF}."""
     clip_path, crop_path = os.path.join(work, "clip.gpkg"), os.path.join(work, "crop.gpkg")
     with _GEO_LOCK:
-        clip.to_file(clip_path, driver="GPKG")
         crop.to_file(crop_path, driver="GPKG")
         area = unary_union(list(clip.to_crs(4326).geometry))
     outside = [t for t, it in by_tile.items() if not shape(it["geometry"]).intersects(area)]
@@ -945,30 +1382,58 @@ def run_scene(by_tile, scene_id, tag, tclt, work, threads, clip, crop):
     cos_az = math.cos(math.radians(90.0 - elevation))
     log("Sun elevation: {:.2f} deg".format(elevation))
     bands = prepare_bands(by_tile, clip, work, scene_id, cos_az, threads)
+    write_clip_in_raster_crs(clip, bands[0], clip_path)
+    tp = None
+    if tp_area is not None:
+        tp_dir = os.path.join(work, "tie_point_area")
+        os.makedirs(tp_dir, exist_ok=True)
+        log("  Tie-point area: preparing bands {}".format(", ".join(map(str, TP_BANDS))))
+        tp_bands = prepare_bands(tp_tiles, tp_area, tp_dir, scene_id + "_TP", cos_az, threads, bands=TP_BANDS)
+        tp_clip = os.path.join(tp_dir, "tp_clip.gpkg")
+        write_clip_in_raster_crs(tp_area, tp_bands[0], tp_clip)
+        tp = (tp_bands, tp_clip)
 
     project = os.path.join(work, "wpm_1m.txt")
     tclt_log = os.path.join(work, "tclt_log.txt")
-    for i, moravec in enumerate(MORAVEC_LADDER):
-        write_tclt_project(project, bands, clip_path, "An_WPM_PCA_RGB321_" + tag, moravec)
-        log("Running TCLT ({} threads, MORAVEC_MIN_ABS_CORR={})...".format(threads, moravec))
-        code, output = run_tclt(tclt, project, work, tclt_log, threads)
+    ladder = list(ladder or MORAVEC_LADDER)
+    ram_gb = 1.0 + (pan_pixels(clip) * TCLT_RAM_BYTES_PER_PAN_PIXEL
+                    + (pan_pixels(tp_area) * TP_RAM_BYTES_PER_PAN_PIXEL if tp_area is not None else 0)) / 1024 ** 3
+    for i, moravec in enumerate(ladder):
+        write_tclt_project(project, bands, clip_path, "An_WPM_PCA_RGB321_" + tag, moravec, tp)
+        reserved = RAM_BUDGET.reserve(ram_gb)
+        try:
+            log("Running TCLT ({} threads, MORAVEC_MIN_ABS_CORR={})...".format(threads, moravec))
+            _TLS.tclt_peak = 0
+            code, output = run_tclt(tclt, project, work, tclt_log, threads)
+        finally:
+            RAM_BUDGET.release(reserved)
+        peak = getattr(_TLS, "tclt_peak", 0)
+        if not SHOW_TCLT_OUTPUT:
+            log_detail("TCLT output (MORAVEC_MIN_ABS_CORR={})".format(moravec), output)
         tie_point_failure = "Unable to locate tie-points" in output
         if code == 0 or not tie_point_failure:
             break
-        if i < len(MORAVEC_LADDER) - 1:
+        if i < len(ladder) - 1:
             log("Not enough tie points; retrying with a lower threshold.")
 
     failed = [l for l in output.splitlines() if "Status:FAIL" in l]
     if code != 0 or failed:
         if not SHOW_TCLT_OUTPUT:
-            log(output)
+            log(output, to_file=False)
         if tie_point_failure:
-            raise PipelineError("Band registration failed: not enough tie points (no recognizable features).")
+            raise TiePointError("Band registration failed: not enough tie points (no recognizable features).")
         if code is not None and code < 0:
-            raise PipelineError("TCLT was killed by signal {} (out of memory?).".format(-code))
+            raise PipelineError("TCLT was killed by signal {} (out of memory?) - peak RAM {:.1f} GB, ~{:.0f} GB "
+                                "reserved for it.".format(-code, peak / 1024 ** 3, ram_gb))
         raise PipelineError("TCLT failed (exit code {}). The first 'Status:FAIL' line in the TCLT output is the cause."
                             .format(code))
-    log("TCLT finished ({:.1f} GB of temporary files). Writing images...".format(folder_gb(work)))
+    if info is not None:
+        info["moravec"] = moravec
+    px = pan_pixels(clip)
+    if peak and tp_area is None:
+        _RAM_STATS.append((peak, px))
+    log("TCLT finished ({:.1f} GB of temporary files, peak RAM {:.1f} GB for {:.0f} M pan pixels = {:.0f} bytes "
+        "per pan pixel). Writing images...".format(folder_gb(work), peak / 1024 ** 3, px / 1e6, peak / px if px else 0))
     return build_products(work, crop_path, threads)
 
 
@@ -988,58 +1453,250 @@ def export_products(products, scene_id, threads):
     return outputs
 
 
+def grow_area(by_tile, clip, margin_m):
+    """Clip area grown by `margin_m`, plus the same-date scenes (neighbouring tiles) it reaches."""
+    day = date_of(next(iter(by_tile.values())))
+    with _GEO_LOCK:
+        utm = clip.estimate_utm_crs()
+        grown = unary_union(list(clip.to_crs(utm).geometry)).buffer(margin_m, join_style=2)
+        grown = gpd.GeoSeries([grown], crs=utm).to_crs(4326).iloc[0]
+    tiles = same_date_tiles(day, grown, by_tile)
+    area = grown.intersection(footprint_of(tiles))
+    if PROCESS_ENTIRE_TILE and roi_polygon() is not None:
+        area = area.union(unary_union(list(clip.to_crs(4326).geometry)))   # never smaller than before
+    with _GEO_LOCK:
+        return tiles, gpd.GeoDataFrame({"id": [1]}, geometry=[area], crs=4326)
+
+
+def pan_pixels(gdf):
+    """Pan (2 m) pixels in the bounding box of a GeoDataFrame."""
+    with _GEO_LOCK:
+        g = gdf.to_crs(gdf.estimate_utm_crs()) if gdf.crs.is_geographic else gdf
+        x0, y0, x1, y1 = g.total_bounds
+    return (x1 - x0) * (y1 - y0) / PAN_PIXEL_M2
+
+
+def free_disk_bytes():
+    return shutil.disk_usage(temp_root()).free
+
+
+def split_area(clip, crop, k):
+    """Split `crop` into k x k pieces; each piece gets its own clip (piece + ROI_BUFFER_KM, inside `clip`)."""
+    if k == 1:
+        return [(clip, crop)]
+    pad = min(max(float(ROI_BUFFER_KM), 0.002), 10.0) * 1000.0
+    with _GEO_LOCK:
+        utm = crop.estimate_utm_crs() if crop.crs.is_geographic else crop.crs
+        crop_g = unary_union(list(crop.to_crs(utm).geometry))
+        clip_g = unary_union(list(clip.to_crs(utm).geometry))
+        x0, y0, x1, y1 = crop_g.bounds
+        dx, dy = (x1 - x0) / k, (y1 - y0) / k
+        pieces = []
+        for j in range(k):
+            for i in range(k):
+                cell = box(x0 + i * dx, y1 - (j + 1) * dy, x0 + (i + 1) * dx, y1 - j * dy)
+                core = cell.intersection(crop_g)
+                if core.area < 1.0:
+                    continue
+                pieces.append((gpd.GeoDataFrame({"id": [1]}, geometry=[cell.buffer(pad, join_style=2).intersection(clip_g)], crs=utm),
+                               gpd.GeoDataFrame({"id": [1]}, geometry=[core], crs=utm)))
+    return pieces
+
+
+def run_expanding(by_tile, scene_id, tag, tclt, work, threads, clip, crop):
+    """run_scene; on tie-point failure, retry with the tie points searched in an area grown by EXPAND_KM
+    (then 2x, ...), bringing in neighbouring tiles of the same date. Only the tie-point search grows: the
+    image is still processed over `clip` and cropped to `crop`, so the temporary disk stays small. If the
+    disk is still short, the image is processed in pieces that all use the same tie-point area."""
+    done = _TP_FAILED.get(tag, 0)                 # attempts that already failed in an earlier try
+    error = TiePointError("Band registration failed: not enough tie points (no recognizable features).")
+    if done == 0:
+        attempt = os.path.join(work, "try0")
+        os.makedirs(attempt, exist_ok=True)
+        try:
+            return run_scene(by_tile, scene_id, tag, tclt, attempt, threads, clip, crop)
+        except TiePointError as exc:
+            error = exc
+            _TP_FAILED[tag] = 1
+            if not KEEP_TEMP:
+                shutil.rmtree(attempt, ignore_errors=True)
+    else:
+        log("No tie points in earlier attempts - continuing from there")
+    if not EXPAND_ON_FAIL:
+        raise error
+    step = float(EXPAND_KM or ROI_SIZE_KM)
+    for k, margin in enumerate([step * n for n in range(1, int(EXPAND_STEPS) + 1)], start=1):
+        if k < done:
+            continue
+        try:
+            tiles, area = grow_area(by_tile, clip, margin * 1000.0)
+        except Exception as exc:                              # STAC unavailable: cannot grow
+            log("  Could not grow the area ({}).".format(str(exc)[:120]))
+            break
+        extra = [t for t in tiles if t not in by_tile]
+        tp_disk = pan_pixels(area) * TP_DISK_BYTES_PER_PAN_PIXEL
+        free = free_disk_bytes() * 0.9
+        pieces = None
+        for n in (1, 2, 3, 4):
+            candidate = split_area(clip, crop, n)
+            need = tp_disk + max(pan_pixels(c) for c, _ in candidate) * DISK_BYTES_PER_PAN_PIXEL
+            if need <= free:
+                pieces = candidate
+                break
+        if pieces is None:
+            error = TiePointError("Band registration failed: not enough tie points, and growing the tie-point area "
+                                  "by {:g} km needs ~{:.0f} GB of temporary disk ({:.0f} GB free). Point TEMP_DIR to a "
+                                  "larger disk.".format(margin, need / 1024 ** 3, free / 0.9 / 1024 ** 3))
+            log("  " + str(error))
+            break
+        log("No tie points - searching tie points in the area grown by {:g} km{}{}".format(
+            margin, " + same-date tile(s) " + ", ".join(extra) if extra else "",
+            " (image in {} pieces to fit the disk)".format(len(pieces)) if len(pieces) > 1 else ""))
+        attempt = os.path.join(work, "try{}".format(k))
+        info, results = {}, []
+        try:
+            for i, (piece_clip, piece_crop) in enumerate(pieces):
+                piece_dir = os.path.join(attempt, "piece{}".format(i))
+                os.makedirs(piece_dir, exist_ok=True)
+                ladder = MORAVEC_LADDER[MORAVEC_LADDER.index(info["moravec"]):] if "moravec" in info else None
+                products = run_scene(by_tile, scene_id, tag, tclt, piece_dir, threads, piece_clip, piece_crop,
+                                     tp_tiles=tiles, tp_area=area, ladder=ladder, info=info)
+                if len(pieces) == 1:
+                    return products
+                kept = {}
+                for kind, path in products.items():               # keep the piece, free the TCLT files
+                    kept[kind] = os.path.join(attempt, "piece{}_{}.tif".format(i, kind))
+                    shutil.move(path, kept[kind])
+                if not KEEP_TEMP:
+                    shutil.rmtree(piece_dir, ignore_errors=True)
+                results.append(kept)
+                if len(pieces) > 1:
+                    log("  Piece {}/{} done".format(i + 1, len(pieces)))
+            return {kind: mosaic([r[kind] for r in results], os.path.join(attempt, "pieces_{}.tif".format(kind)), threads)
+                    for kind in results[0]}
+        except TiePointError as exc:
+            error = exc
+            _TP_FAILED[tag] = k + 1
+            if not KEEP_TEMP:
+                shutil.rmtree(attempt, ignore_errors=True)
+    raise error
+
+
 def process_roi(items, tclt, threads):
     """ROI mode: one TCLT run for the ROI of one date (several tiles of the date are mosaicked)."""
     work = new_work_dir()
     try:
         roi, _, _ = load_roi(work, quiet=True)
         by_tile, scene_id, tag = scene_info(items)
+        set_log_name(scene_id)
         log("Scene(s): {}".format(", ".join(it["id"] for _, it in sorted(by_tile.items()))))
         with _GEO_LOCK:
             area = unary_union(list(roi.to_crs(4326).geometry))
         covered = area.intersection(footprint_of(by_tile)).area / area.area
         if covered < MIN_COVERAGE:
-            raise PipelineError("Only {:.0%} of the ROI is covered by the selected scene(s) ({:.0%} required). "
-                                "Move the ROI inside the scene, add the adjacent tile from the same date, "
+            # complete the ROI with neighbouring tiles of the same date
+            tiles = same_date_tiles(date_of(items[0]), area, by_tile)
+            extra = [t for t in tiles if t not in by_tile]
+            if extra:
+                by_tile = tiles
+                covered = area.intersection(footprint_of(by_tile)).area / area.area
+                log("ROI crosses the tile edge - added same-date tile(s): {}".format(", ".join(extra)))
+        if covered < MIN_COVERAGE:
+            raise PipelineError("Only {:.0%} of the ROI is covered by scenes of this date ({:.0%} required) and no "
+                                "neighbouring tile of the same date was found. Move the ROI inside the scene "
                                 "or set PROCESS_ENTIRE_TILE = True.".format(covered, MIN_COVERAGE))
-        products = run_scene(by_tile, scene_id, tag, tclt, work, threads, roi, roi)
+        products = run_expanding(by_tile, scene_id, tag, tclt, work, threads, roi, roi)
         return export_products(products, scene_id, threads)
     finally:
         drop_work_dir(work)
 
 
-def tile_blocks(items):
-    """Full-tile mode: a grid of BLOCK_SIZE_KM squares over the scene footprint.
-    Returns (crs, [(core, clip)]): core = block part kept in the mosaic, clip = core + ROI_BUFFER_KM margin."""
-    by_tile, _, _ = scene_info(items)
+_AUTO_BLOCK_KM = None
+
+
+def block_size_km():
+    """BLOCK_SIZE_KM, or (None) the size that processes the most area per hour: blocks run in parallel
+    as far as CPUs and the free temporary disk allow, and smaller blocks waste more on their margins."""
+    global _AUTO_BLOCK_KM
+    if BLOCK_SIZE_KM:
+        return min(max(float(BLOCK_SIZE_KM), ROI_SIZE_RANGE_KM[0]), ROI_SIZE_RANGE_KM[1])
+    if _AUTO_BLOCK_KM is None:
+        cpus = detect_cpus()
+        free = shutil.disk_usage(temp_root()).free / 1024 ** 3
+        pad = min(max(float(ROI_BUFFER_KM), 0.002), 10.0)
+        best = None
+        for km in range(ROI_SIZE_RANGE_KM[0], ROI_SIZE_RANGE_KM[1] + 1):
+            side = km + 2 * pad
+            disk = (side * 1000.0) ** 2 / PAN_PIXEL_M2 * DISK_BYTES_PER_PAN_PIXEL / 1024 ** 3
+            jobs = min(max(1, cpus // THREADS_PER_DATE_MIN), int(free // disk))
+            if jobs < 1:
+                continue
+            rate = jobs * km * km / (side * side)          # useful area processed at the same time
+            if best is None or rate > best[0] + 1e-9:
+                best = (rate, km, jobs, disk)
+        _AUTO_BLOCK_KM = best[1] if best else ROI_SIZE_RANGE_KM[0]
+        if best:
+            log("Automatic block size: {} km ({} block(s) at a time, ~{:.0f} GB temporary disk each, {:.0f} GB free)"
+                .format(best[1], best[2], best[3], free))
+    return float(_AUTO_BLOCK_KM)
+
+
+def tile_blocks(item):
+    """Full-tile mode: a grid of BLOCK_SIZE_KM squares over the scene footprint (clipped to the
+    ROI_FILE polygon when set). Small slivers at the edges are merged into the neighbouring block,
+    so the whole area is covered. Returns (crs, footprint, target, [{"core", "cell"}]):
+    core = part kept in the mosaic, cell = square(s) the block is built from."""
+    by_tile, _, _ = scene_info([item])
+    area = footprint_of(by_tile)
+    if roi_polygon() is not None:
+        area = area.intersection(roi_polygon())
+    if area.is_empty:
+        return None, None, None, []
     with _GEO_LOCK:
         fp = gpd.GeoDataFrame({"id": [1]}, geometry=[footprint_of(by_tile)], crs=4326)
         crs = fp.estimate_utm_crs()
         fp = fp.to_crs(crs).geometry.iloc[0]
-    step = min(max(float(BLOCK_SIZE_KM), ROI_SIZE_RANGE_KM[0]), ROI_SIZE_RANGE_KM[1]) * 1000.0
-    pad = min(max(float(ROI_BUFFER_KM), 0.002), 10.0) * 1000.0
-    x0, y0, x1, y1 = fp.bounds
-    blocks = []
+        target = gpd.GeoSeries([area], crs=4326).to_crs(crs).iloc[0]
+    step = block_size_km() * 1000.0
+    x0, y0, x1, y1 = target.bounds
+    blocks, slivers = [], []
     for j in range(int(math.ceil((y1 - y0) / step))):
         for i in range(int(math.ceil((x1 - x0) / step))):
             cell = box(x0 + i * step, y1 - (j + 1) * step, x0 + (i + 1) * step, y1 - j * step)
-            core = cell.intersection(fp)
-            if core.area < 0.02 * cell.area:
+            core = cell.intersection(target)
+            if core.area < 1.0:                              # nothing there
                 continue
-            blocks.append((core, cell.buffer(pad, join_style=2).intersection(fp)))
-    return crs, blocks
+            (slivers if core.area < 0.05 * cell.area else blocks).append({"core": core, "cell": cell})
+    for piece in slivers:                                    # attach each sliver to the block it touches most
+        touching = [(piece["core"].buffer(1.0).intersection(b["core"]).area, b) for b in blocks]
+        touching = [t for t in touching if t[0] > 0]
+        if touching:
+            host = max(touching, key=lambda t: t[0])[1]
+            host["core"] = host["core"].union(piece["core"])
+            host["cell"] = host["cell"].union(piece["cell"])
+        else:
+            blocks.append(piece)
+    return crs, fp, target, blocks
 
 
-def process_block(items, tclt, threads, crs, core, clip, dest, index, total):
+def process_block(item, tclt, threads, crs, fp, block, dest, index, total):
     """Full-tile mode: one block. Products are cropped to the block core and kept in `dest`.
-    A block that fails (e.g. only water, no tie points) is skipped and left as a gap."""
+    The block is processed with the selected scene (registration failures grow the area into
+    neighbouring tiles of the same date). Edge blocks that still have pixels without data are then
+    completed with the same-date neighbouring tiles. A block that cannot be processed is left as a gap."""
     work = new_work_dir()
     try:
-        by_tile, scene_id, tag = scene_info(items)
+        by_tile, scene_id, tag = scene_info([item])
+        pad = min(max(float(ROI_BUFFER_KM), 0.002), 10.0) * 1000.0
+        cell = block["cell"].buffer(pad, join_style=2)
         with _GEO_LOCK:
-            clip_gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[clip], crs=crs)
-            core_gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[core], crs=crs)
-        products = run_scene(by_tile, scene_id, "{}_b{:03d}".format(tag, index), tclt, work, threads, clip_gdf, core_gdf)
+            clip_gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[cell.intersection(fp)], crs=crs)
+            core_gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[block["core"]], crs=crs)
+        name = "{}_b{:03d}".format(tag, index)
+        products = run_expanding(by_tile, scene_id, name, tclt, work, threads, clip_gdf, core_gdf)
+        if not block["core"].within(fp.buffer(-pad)):        # edge block
+            products = fill_from_neighbours(item, by_tile, scene_id, name, tclt, work, threads, crs, cell,
+                                            core_gdf, products, "Block {}/{}".format(index, total))
         kept = {}
         for kind, path in products.items():
             kept[kind] = os.path.join(dest, "block{:03d}_{}.tif".format(index, kind))
@@ -1047,10 +1704,61 @@ def process_block(items, tclt, threads, crs, core, clip, dest, index, total):
         log("Block {}/{} done".format(index, total))
         return kept
     except PipelineError as exc:
-        log("Block {}/{} skipped: {}".format(index, total, exc))
-        return {"error": str(exc)}
+        log("Block {}/{} failed: {}".format(index, total, exc))
+        return {"error": str(exc), "retry": not isinstance(exc, TiePointError)}
     finally:
         drop_work_dir(work)
+
+
+def fill_from_neighbours(item, by_tile, scene_id, name, tclt, work, threads, crs, cell, core_gdf, products, label):
+    """If the block still has pixels without data, reprocess it with the neighbouring tiles of the same
+    date (the selected scene keeps priority) and keep that result only if it covers more."""
+    core = core_gdf.geometry.iloc[0]
+    share, empty = coverage(next(iter(products.values())), core, crs)
+    if share >= 0.999:
+        return products
+    try:
+        with _GEO_LOCK:
+            cell84 = gpd.GeoSeries([cell], crs=crs).to_crs(4326).iloc[0]
+        tiles = same_date_tiles(date_of(item), cell84, by_tile)
+    except Exception as exc:                                  # STAC unavailable
+        log("{}: neighbour lookup failed ({}); keeping this result.".format(label, str(exc)[:120]))
+        return products
+    extra = [t for t in tiles if t not in by_tile]
+    if not extra:
+        log("{}: {:.2f} km2 without data and no same-date neighbour tile.".format(label, empty))
+        return products
+    selected = {t: tiles[t] for t in extra if tiles[t]["id"] in _SELECTED_IDS}
+    if selected:
+        with _GEO_LOCK:
+            own = gpd.GeoSeries([shape(item["geometry"])], crs=4326).to_crs(crs).iloc[0]
+            others = gpd.GeoSeries([footprint_of(selected)], crs=4326).to_crs(crs).iloc[0]
+            gap = core.difference(own)
+            covered = gap.is_empty or gap.difference(others).area <= 0.01 * gap.area
+        if covered:
+            log("{}: {:.2f} km2 without data - covered by the selected same-date scene(s) {} (processed on "
+                "their own); not repeated here.".format(label, empty, ", ".join(sorted(selected))))
+            return products
+    log("{}: {:.2f} km2 without data - completing with same-date tile(s) {}".format(label, empty, ", ".join(extra)))
+    with _GEO_LOCK:
+        union_fp = gpd.GeoSeries([footprint_of(tiles)], crs=4326).to_crs(crs).iloc[0]
+        clip = gpd.GeoDataFrame({"id": [1]}, geometry=[cell.intersection(union_fp)], crs=crs)
+    alt = os.path.join(work, "with_neighbours")
+    os.makedirs(alt, exist_ok=True)
+    try:
+        filled = run_expanding(tiles, scene_id, name + "n", tclt, alt, threads, clip, core_gdf)
+    except PipelineError as exc:
+        log("{}: neighbour attempt failed ({}); keeping the selected-scene result.".format(label, exc))
+        return products
+    share2, empty2 = coverage(next(iter(filled.values())), core, crs)
+    if share2 > share:
+        log("{}: empty area {:.2f} -> {:.2f} km2".format(label, empty, empty2))
+        # Pixels the selected scene already produced are kept exactly as they are; the neighbour run
+        # only fills the pixels that were empty.
+        return {kind: mosaic([path, products[kind]], os.path.join(alt, "filled_{}.tif".format(kind)), threads)
+                if kind in products else path for kind, path in filled.items()}
+    log("{}: no improvement; keeping the selected-scene result.".format(label))
+    return products
 
 
 def mosaic(paths, dst, threads):
@@ -1086,9 +1794,28 @@ def mosaic(paths, dst, threads):
     return dst
 
 
-def finish_tile(items, block_results, dest, threads):
-    """Mosaic the blocks of one date and write the final images."""
-    _, scene_id, _ = scene_info(items)
+def coverage(path, target, target_crs):
+    """Share of the target area that has image data in the mosaic (0 = empty)."""
+    with rasterio.open(path) as src:
+        with _GEO_LOCK:
+            geom = gpd.GeoSeries([target], crs=target_crs).to_crs(src.crs).iloc[0]
+        pixel = abs(src.transform.a * src.transform.e)
+        geom = geom.buffer(-2 * abs(src.transform.a))      # ignore the outermost 2 pixels (edge rounding)
+        if geom.is_empty:
+            return 1.0, 0.0
+        filled = 0
+        for r in range(0, src.height, EXPORT_BLOCK_ROWS):
+            n = min(EXPORT_BLOCK_ROWS, src.height - r)
+            win = Window(0, r, src.width, n)
+            inside = geometry_mask([mapping(geom)], out_shape=(n, src.width), invert=True,
+                                   transform=window_transform(win, src.transform))
+            filled += int((inside & (src.read(1, window=win) != 0)).sum())
+    return min(1.0, filled * pixel / geom.area), max(0.0, geom.area - filled * pixel) / 1e6
+
+
+def finish_tile(item, block_results, dest, threads, target=None, target_crs=None):
+    """Mosaic the blocks of one scene and write its final images."""
+    _, scene_id, _ = scene_info([item])
     done = [r for r in block_results if "error" not in r]
     failed = len(block_results) - len(done)
     if not done:
@@ -1101,6 +1828,10 @@ def finish_tile(items, block_results, dest, threads):
         paths = [r[kind] for r in done if kind in r]
         if paths:
             products[kind] = mosaic(paths, os.path.join(dest, "mosaic_{}.tif".format(kind)), threads)
+    if target is not None and products:
+        share, empty_km2 = coverage(next(iter(products.values())), target, target_crs)
+        log("Coverage: {:.2%} of the area has image data ({:.2f} km2 empty{})".format(
+            share, empty_km2, ", {} block(s) failed".format(failed) if failed else ""))
     return export_products(products, scene_id, threads)
 
 
@@ -1115,8 +1846,9 @@ def require_libs():
 def plan_parallelism(n_jobs, pan_px_per_job, disk_gb_per_job=None):
     """Jobs run at the same time and TCLT/GDAL threads per job, from CPU, RAM and disk."""
     cpus, ram = detect_cpus(), detect_ram_gb()
-    ram_per_job = 2.0 + pan_px_per_job * RAM_BYTES_PER_PAN_PIXEL / 1024 ** 3
-    limits = [n_jobs, max(1, cpus // THREADS_PER_DATE_MIN), max(1, int(ram * 0.8 // ram_per_job))]
+    ram_per_job = 2.0 + pan_px_per_job * (RAM_BYTES_PER_PAN_PIXEL + TCLT_RAM_BYTES_PER_PAN_PIXEL) / 1024 ** 3
+    RAM_BUDGET.reset(ram * 0.9)
+    limits = [n_jobs, max(1, cpus // THREADS_PER_DATE_MIN), max(1, int(ram * 0.9 // ram_per_job))]
     if disk_gb_per_job:
         free = shutil.disk_usage(temp_root()).free / 1024 ** 3
         log("Disk: ~{:.0f} GB per block (conservative estimate), {:.0f} GB free in TEMP_DIR".format(disk_gb_per_job, free))
@@ -1200,7 +1932,7 @@ def cmd_check():
     log("  up to {} job(s) at a time, {} threads each".format(
         max(1, cpus // THREADS_PER_DATE_MIN), max(1, cpus // max(1, cpus // THREADS_PER_DATE_MIN))))
     try:
-        log("  temp dir: {} ({:.0f} GB free)".format(temp_root(), shutil.disk_usage(temp_root()).free / 1024 ** 3))
+        log("  temp dir: {} ({:.0f} GB free)".format(temp_base(), shutil.disk_usage(temp_base()).free / 1024 ** 3))
         log("  output:   {}".format(output_dir()))
     except OSError as exc:
         ok = False
@@ -1224,7 +1956,7 @@ def print_scenes(scenes):
 
 
 def save_thumbnails(scenes):
-    folder = os.path.join(temp_root(), "thumbnails")
+    folder = os.path.join(temp_base(), "thumbnails")
     os.makedirs(folder, exist_ok=True)
 
     def fetch(args):
@@ -1277,9 +2009,33 @@ def parse_selection(text, n):
     return chosen
 
 
+def pick_per_tile(scenes, which):
+    """One scene per tile: the latest or earliest date."""
+    best = {}
+    for sc in scenes:
+        cur = best.get(sc["tile"])
+        if cur is None or (sc["date"] > cur["date"] if which == "latest" else sc["date"] < cur["date"]):
+            best[sc["tile"]] = sc
+    return sorted(best.values(), key=lambda sc: (sc["date"], sc["tile"] or ""))
+
+
+def resolve_selection(choice, scenes):
+    """'all', 'latest', 'earliest' or a list of numbers/ranges typed by the user."""
+    key = str(choice).strip().lower()
+    if key in ("all", "*"):
+        return list(scenes)
+    if key in ("latest", "earliest"):
+        return pick_per_tile(scenes, key)
+    return [scenes[i] for i in parse_selection(key, len(scenes))]
+
+
 def select_scenes(scenes):
+    if isinstance(SCENE_IDS, str):
+        chosen = resolve_selection(SCENE_IDS, scenes)
+        log("SCENE_IDS = \"{}\": {} scene(s) selected.".format(SCENE_IDS, len(chosen)))
+        return chosen
     if SCENE_IDS:
-        by_id = {s["id"]: s for s in scenes}
+        by_id = {sc["id"]: sc for sc in scenes}
         missing = [i for i in SCENE_IDS if i not in by_id]
         if missing:
             raise PipelineError("SCENE_IDS not found in the search (check dates/ROI): " + ", ".join(missing))
@@ -1289,15 +2045,15 @@ def select_scenes(scenes):
         raise PipelineError("No terminal to choose scenes; fill SCENE_IDS.")
     while True:
         try:
-            text = input("Scenes to process (e.g. 1,3,5-7 or 'all'; Enter = cancel): ")
+            text = input("Scenes to process (e.g. 1,3,5-7 | all | latest | earliest; Enter = cancel): ")
         except EOFError:
             text = ""
         if not text.strip():
             raise Cancelled("No scene selected.")
         try:
-            chosen = parse_selection(text, len(scenes))
+            chosen = resolve_selection(text, scenes)
             if chosen:
-                return [scenes[i] for i in chosen]
+                return chosen
         except ValueError as exc:
             print("  Invalid input ({}).".format(exc))
 
@@ -1323,26 +2079,38 @@ def cmd_process():
     tclt = get_tclt()
     log("TCLT: {}{}".format(tclt.exe, " (runtime: {})".format(tclt.runtime) if tclt.runtime else ""))
 
+    _TP_FAILED.clear()
+    del _RAM_STATS[:]
     scenes = search_scenes()
     if not scenes:
         raise PipelineError("No scenes found. Widen the dates or move the ROI.")
-    runs = group_by_date(select_scenes(scenes))
+    chosen = select_scenes(scenes)
+    _SELECTED_IDS.clear()
+    _SELECTED_IDS.update(sc["id"] for sc in chosen)
+    started = time.time()                       # processing time (excludes scene selection)
 
-    # Work units: one per date (ROI mode) or one per block (full-tile mode)
+    # Work units: one per date (ROI mode) or one per block of each scene (full-tile / area mode)
     units, tiles = [], {}
     if PROCESS_ENTIRE_TILE:
-        for day, group in runs:
-            items = [s["item"] for s in group]
-            crs, blocks = tile_blocks(items)
-            dest = new_work_dir("tile_")
-            tiles[day] = {"items": items, "dest": dest, "results": []}
-            log("{}: full tile split into {} block(s) of {:g} km".format(day, len(blocks), BLOCK_SIZE_KM))
-            for i, (core, clip) in enumerate(blocks, start=1):
-                units.append({"day": day, "tag": "{} {}/{}".format(day, i, len(blocks)), "px": clip.area / PAN_PIXEL_M2,
-                              "run": (lambda t, a=(items, tclt), b=(crs, core, clip, dest, i, len(blocks)):
-                                      process_block(a[0], a[1], t, *b))})
+        for sc in chosen:
+            crs, fp, target, blocks = tile_blocks(sc["item"])
+            if not blocks:
+                log("{}: outside the ROI_FILE area - skipped".format(sc["id"]))
+                continue
+            tiles[sc["id"]] = {"item": sc["item"], "dest": new_work_dir("tile_"), "results": [], "total": len(blocks),
+                               "target": target, "crs": crs}
+            log("{} {}: {} block(s) of {:g} km".format(sc["date"], sc["tile"], len(blocks), block_size_km()))
+            pad = min(max(float(ROI_BUFFER_KM), 0.002), 10.0) * 1000.0
+            for i, block in enumerate(blocks, start=1):
+                units.append({"key": sc["id"], "tag": "{} {} {}/{}".format(sc["date"], sc["tile"], i, len(blocks)),
+                              "px": block["cell"].buffer(pad, join_style=2).area / PAN_PIXEL_M2,
+                              "run": (lambda t, item=sc["item"], b=(crs, fp, block, tiles[sc["id"]]["dest"], i, len(blocks)):
+                                      process_block(item, tclt, t, *b))})
+        if not units:
+            raise PipelineError("No selected scene intersects the ROI_FILE area.")
         px = max(u["px"] for u in units)
         disk = px * DISK_BYTES_PER_PAN_PIXEL / 1024 ** 3
+        log("{} scene(s), {} block(s) in total".format(len(tiles), len(units)))
     else:
         work = new_work_dir("plan_")
         try:
@@ -1350,66 +2118,88 @@ def cmd_process():
         finally:
             drop_work_dir(work)
         disk = None
-        for day, group in runs:
-            units.append({"day": day, "tag": day, "px": px,
-                          "run": (lambda t, items=[s["item"] for s in group]: process_roi(items, tclt, t))})
+        for day, group in group_by_date(chosen):
+            units.append({"key": day, "tag": day, "px": px,
+                          "run": (lambda t, items=[sc["item"] for sc in group]: process_roi(items, tclt, t))})
 
     parallel, threads, cpus, ram, ram_per_unit = plan_parallelism(len(units), px, disk)
     log("Resources: {} CPUs, {:.0f} GB free RAM -> {} job(s) at a time, {} threads each (~{:.0f} GB RAM per job)"
         .format(cpus, ram, parallel, threads, ram_per_unit))
 
     def run_unit(unit):
-        _TLS.tag = unit["tag"]
+        _TLS.tag, _TLS.log_key = unit["tag"], unit["key"]
         return unit["run"](threads)
+
+    def run_finish(key):
+        tile = tiles[key]
+        _TLS.tag, _TLS.log_key = key, key
+        try:
+            return finish_tile(tile["item"], tile["results"], tile["dest"], max(1, cpus // 2), tile["target"], tile["crs"])
+        finally:
+            drop_work_dir(tile["dest"])
 
     outputs, failed = [], []
     executor = ThreadPoolExecutor(parallel)
-    futures = {executor.submit(run_unit, u): u for u in units}
+    retrier = ThreadPoolExecutor(1)             # blocks that failed for other reasons get one more try, alone
+    finisher = ThreadPoolExecutor(2)            # mosaics start as soon as a scene's blocks are done
+    pending = {executor.submit(run_unit, u): u for u in units}
+    finishing = {}
     try:
-        for future in as_completed(futures):
-            unit = futures[future]
-            try:
-                result = future.result()
-                if unit["day"] in tiles:
-                    tiles[unit["day"]]["results"].append(result)
-                else:
-                    outputs += result
-                    log("[{}] Done".format(unit["day"]))
-            except Cancelled:
-                if not failed:
-                    raise
-            except Exception as exc:
-                failed.append(unit["day"])
-                log("ERROR ({}): {}".format(unit["tag"], exc))
-                if not CONTINUE_ON_ERROR:
-                    stop_everything()
-                    for other in futures:
-                        other.cancel()
-        executor.shutdown(wait=True)
-
-        # Full-tile mode: mosaic each date once all of its blocks are done
-        pending = [(day, t) for day, t in tiles.items() if day not in failed]
-        if pending:
-            def run_tile(day, tile):
-                _TLS.tag = day
+        while pending:
+            done, _ = wait(list(pending), return_when=FIRST_COMPLETED)
+            for future in done:
+                unit = pending.pop(future)
                 try:
-                    return finish_tile(tile["items"], tile["results"], tile["dest"], max(1, cpus // len(pending)))
-                finally:
-                    drop_work_dir(tile["dest"])
-            with ThreadPoolExecutor(len(pending)) as ex:
-                tile_futures = {ex.submit(run_tile, day, t): day for day, t in pending}
-                for future in as_completed(tile_futures):
-                    try:
-                        outputs += future.result()
-                    except PipelineError as exc:
-                        failed.append(tile_futures[future])
-                        log("ERROR ({}): {}".format(tile_futures[future], exc))
+                    result = future.result()
+                    if unit["key"] in tiles:
+                        if isinstance(result, dict) and result.get("retry") and not unit.get("retried"):
+                            with log_key(unit["key"]):
+                                log("[{}] will be retried once more: {}".format(unit["tag"], result["error"]))
+                            unit = dict(unit, retried=True)
+                            pending[retrier.submit(run_unit, unit)] = unit
+                            continue
+                        tile = tiles[unit["key"]]
+                        tile["results"].append(result)
+                        if len(tile["results"]) == tile["total"] and unit["key"] not in failed:
+                            finishing[finisher.submit(run_finish, unit["key"])] = unit["key"]
+                    else:
+                        outputs += result
+                        with log_key(unit["key"]):
+                            log("[{}] Done".format(unit["key"]))
+                except CancelledError:
+                    continue
+                except Cancelled:
+                    if not failed:
+                        raise
+                except Exception as exc:
+                    failed.append(unit["key"])
+                    with log_key(unit["key"]):
+                        log("ERROR ({}): {}".format(unit["tag"], exc))
+                    if not CONTINUE_ON_ERROR:
+                        stop_everything()
+                        for other in pending:
+                            other.cancel()
+        executor.shutdown(wait=True)
+        retrier.shutdown(wait=True)
+        for future in as_completed(finishing):
+            try:
+                outputs += future.result()
+            except PipelineError as exc:
+                failed.append(finishing[future])
+                with log_key(finishing[future]):
+                    log("ERROR ({}): {}".format(finishing[future], exc))
+        finisher.shutdown(wait=True)
     except KeyboardInterrupt:
         log("Interrupted - stopping TCLT and cleaning temporary files...")
         stop_everything()
         executor.shutdown(wait=False, cancel_futures=True)
-        for work in list(_WORK_DIRS):
+        retrier.shutdown(wait=False, cancel_futures=True)
+        finisher.shutdown(wait=False, cancel_futures=True)
+        for work in list(_WORK_DIRS) + list(_TCLT_TMPS):
             shutil.rmtree(work, ignore_errors=True)
+        cleanup_temp(remove_thumbnails=True)
+        log("Interrupted by user.")
+        close_logs()
         if not in_jupyter():
             os._exit(130)
         raise Cancelled("Interrupted by user.")
@@ -1418,8 +2208,17 @@ def cmd_process():
             if os.path.isdir(t["dest"]) and not KEEP_TEMP:
                 drop_work_dir(t["dest"])
     log("Finished: {} image(s) in {}".format(len(outputs), output_dir()))
+    if _RAM_STATS:
+        rate = max(p / px for p, px in _RAM_STATS if px)
+        log("TCLT peak RAM: up to {:.1f} GB per run; up to {:.0f} bytes per pan pixel over {} run(s) "
+            "(TCLT_RAM_BYTES_PER_PAN_PIXEL = {})".format(max(p for p, _ in _RAM_STATS) / 1024 ** 3, rate,
+                                                         len(_RAM_STATS), TCLT_RAM_BYTES_PER_PAN_PIXEL))
+    if LOG_DIR and _LOG["files"]:
+        log("Process logs: {}".format(full_path(LOG_DIR)))
+    elapsed = int(time.time() - started)
+    log("Processing time: {:d}h {:02d}min {:02d}s".format(elapsed // 3600, elapsed % 3600 // 60, elapsed % 60))
     if failed:
-        raise PipelineError("Failed date(s): {}".format(", ".join(sorted(set(failed)))))
+        raise PipelineError("Failed: {}".format(", ".join(sorted(set(failed)))))
 
 
 def main(argv=None):
@@ -1429,10 +2228,20 @@ def main(argv=None):
     parser.add_argument("action", nargs="?", default=DEFAULT_ACTION, choices=["check", "search", "process"])
     args, _ = parser.parse_known_args([a for a in argv if not a.startswith("-f") and not a.startswith("--f=")])
     CANCEL.clear()
+    if args.action == "process":
+        start_logs()
     try:
-        if args.action == "check":
+        return _run_action(args.action)
+    finally:
+        close_logs()
+        cleanup_temp(remove_thumbnails=args.action == "process")
+
+
+def _run_action(action):
+    try:
+        if action == "check":
             return 0 if cmd_check() else 1
-        if args.action == "search":
+        if action == "search":
             cmd_search()
         else:
             cmd_process()
