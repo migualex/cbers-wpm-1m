@@ -17,16 +17,24 @@ Leia as instruções completas em [MANUAL.md](MANUAL.md). O plugin foi desenvolv
 
 ``` sh
 python -m pip install --upgrade pip
-python -m pip install geopandas rasterio psutil requests
+python -m pip install numpy requests pyproj geopandas rasterio shapely psutil
 ```
 
-Antes de executar o processamento, baixe o arquivo TCLT disponível na pasta [auxiliary](https://github.com/migualex/cbers-wpm-1m/tree/main/auxiliary). Descompacte o arquivo e salve o `tclt.exe` em um local acessível no computador (ex: `C:\TCLT\tclt.exe`). O caminho para esse arquivo será informado dentro do plugin, na aba Processamento (passo 3.2).
+Antes de executar o processamento, baixe o `tclt_develop-terralib-release-win64.exe` da pasta [auxiliary](https://github.com/migualex/cbers-wpm-1m/tree/main/auxiliary). Ele é um arquivo autoextraível: ao executá-lo, escolha a pasta de destino (ex.: `C:\TCLT`) e será criada a pasta `tclt_install`, com o executável `tclt_exe.exe` dentro (ex.: `C:\TCLT\tclt_install\tclt_exe.exe`). O caminho desse executável é informado no plugin, na aba Processamento (passo 3.2).
 
-## Referência
+## Versão em linha de comando (BDC-Lab)
+
+A pasta [python](python) tem o mesmo processamento em um script de linha de comando para Linux, usado no BDC-Lab. Além das imagens por cena, ele gera o mosaico de um tile inteiro do Brazil Data Cube em torno de uma data de interesse, escolhendo as cenas pela data e pela cobertura de nuvens, alinhando as datas entre si e cortando o resultado no limite do tile. Instalação, uso e metodologia estão em [python/README.md](python/README.md).
+
+## Referências
 
 Fonseca, L. M. G., Prasad, G. S. S. D., & Mascarenhas, N. D. A. (1993).
 Combined interpolation-restoration of Landsat images through FIR filter design techniques.
 International Journal of Remote Sensing, 14(13), 2547–2561.
+
+Wright, N., Duncan, J. M. A., Callow, J. N., Thompson, S. E., & George, R. J. (2025).
+Training sensor-agnostic deep learning models for remote sensing: Achieving state-of-the-art cloud and cloud shadow identification with OmniCloudMask.
+Remote Sensing of Environment, 322, 114694.
 
 ## Licença
 

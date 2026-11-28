@@ -1,95 +1,92 @@
 #!/usr/bin/env python3
 """
-Usage:
-    python wpm_bdc.py check      # verify Python libraries, TCLT, resources and network
-    python wpm_bdc.py search     # list scenes for the ROI and date range
-    python wpm_bdc.py process    # process the selected scenes
+CBERS-4A WPM at 1 m: registration, restoration and PCA fusion of the WPM bands (TerraLib TCLT) for a Brazil
+Data Cube (BDC) tile, a polygon or a point. For a BDC tile, the scenes around a date of interest are combined
+into one cloud-reduced mosaic cut exactly to the tile.
+
+    python wpm_download.py check                              # libraries, TCLT, resources, network
+    python wpm_download.py search                             # list the scenes
+    python wpm_download.py clouds                             # cloud masks and mosaic plans only (no TCLT)
+    python wpm_download.py process                            # process (reuses the cloud masks in CLOUD_DIR)
+    python wpm_download.py process --tile 020025 --date 2026-07-28
 """
 
 # =============================== CONFIGURATION ===============================
 
-TCLT_HOME = "/home/jovyan/tclt"            # folder containing bin/ lib/ share/
+TCLT_HOME = "/home/jovyan/tclt"            # folder with bin/ lib/ share/
 TCLT_EXE = None                            # None = TCLT_HOME/bin/tclt_exe
-TCLT_RUNTIME = "auto"                      # Ubuntu 24.04 runtime: "auto", a path, or None
-                                           
-OUTPUT_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm"          # final images only
-TEMP_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/wpm_tmp"    # work files (all deleted at the end)
-FAST_TEMP_DIR = "auto"                     # "auto": when TEMP_DIR is a network disk (NFS...), the work files go to
-                                           # the local disk (/tmp) if it has room - TCLT ran 2.6x faster there;
-                                           # or a folder on a fast local disk; None = always TEMP_DIR
-LOG_DIR = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/logs"        # full process log, one per image
-                                                                          # (<image name>.log); None = no logs
+TCLT_RUNTIME = "auto"                      # Ubuntu 24.04 runtime: "auto", a path or None
 
-# ----- Region of interest: leave ONLY ONE of the 3 options uncommented (# in front of the others) -----
-# (the --tile command-line option overrides this and uses option 1)
+OUTPUT_DIR = "/home/jovyan/wpm_output"     # mosaics and date maps
+TEMP_DIR = "/home/jovyan/wpm_tmp"          # work files (deleted at the end)
+FAST_TEMP_DIR = "auto"                     # "auto": local disk when TEMP_DIR is a network disk; None = TEMP_DIR
+LOG_DIR = "/home/jovyan/wpm_output/logs"   # one log per image; None = no logs
+CLOUD_DIR = "/home/jovyan/wpm_output/cloud"  # cloud masks (reused) and mosaic plans
 
-# Option 1 - Brazil Data Cube tile: every WPM scene touching the tile is processed in blocks
-# (PROCESS_ENTIRE_TILE does not apply)
-BDC_TILE = "012014"                        # tile "hhhvvv"
-BDC_CLIP_TO_TILE = True                    # False = each WPM scene processed WHOLE (full scene, as before);
-                                           # True = each scene cut to the BDC tile (only the tile area)
-BDC_GRID = "BDC_SM_V2"                     # BDC_SM_V2 (Sentinel-2 16D cube, 105.6 km tiles),
-                                           # BDC_MD_V2 (Landsat 16D, 211.2 km), BDC_LG_V2 (CBERS WFI, 422.4 km)
+# ----- Region: leave only ONE option uncommented (--tile on the command line overrides it) -----
+
+# Option 1 - Brazil Data Cube tiles "hhhvvv" (one mosaic per tile, one after the other; --tile runs just one)
+BDC_TILES = ["020025"]
+SKIP_DONE_TILES = True                     # skip a tile whose mosaic is already in OUTPUT_DIR
+BDC_CLIP_TO_TILE = True                    # True = cut to the tile (mosaic); False = whole scenes
+BDC_GRID = "BDC_SM_V2"                     # BDC_SM_V2 (105.6 km), BDC_MD_V2 (211.2 km), BDC_LG_V2 (422.4 km)
 
 # Option 2 - polygon file (gpkg, shp, geojson...)
-# ROI_FILE = "/home/jovyan/rascunho/biomasbr-amazonia/cbers_wpm/area.gpkg"
+# ROI_FILE = "/home/jovyan/area.gpkg"
 
-# Option 3 - center point: a square of ROI_SIZE_KM around it
+# Option 3 - square of ROI_SIZE_KM around a point
 # ROI_LAT = -7.641964
 # ROI_LON = -63.366138
-# ROI_SIZE_KM = 10                         # square side, 10-40 km
+# ROI_SIZE_KM = 10                         # 10-40 km
 
-# Options 2 and 3: True = whole WPM scenes touching the area, processed in blocks and mosaicked
-# (option 2: clipped to the polygon); False = only the area itself, in one run (option 3: square)
-PROCESS_ENTIRE_TILE = True
-# -------------------------------------------------------------------------------------------------------
+PROCESS_ENTIRE_TILE = True                 # options 2 and 3: True = whole scenes touching the area; False = only the area
+# -----------------------------------------------------------------------------------------------
 
-BLOCK_SIZE_KM = None                       # block size, 10-40 km (larger = more area for band
-                                           # registration). None = automatic: smaller blocks in parallel
+BLOCK_SIZE_KM = None                       # 10-40 km; None = automatic
 
-# When band registration finds no tie points: retry with the tie points searched in a larger area
-# (reaching into neighbouring tiles of the same date if needed). Only the tie-point search grows:
-# the image itself is still processed and cropped to the original block/ROI.
+# No tie points in a block: reuse those of neighbouring blocks of the same pass, then retry over a larger area
 EXPAND_ON_FAIL = True
-EXPAND_KM = None                           # growth per attempt; None = ROI_SIZE_KM (10 if not set)
-EXPAND_STEPS = 2                           # extra attempts (area + 1x, + 2x EXPAND_KM)
-# Before growing, reuse the tie points that TCLT already located in neighbouring blocks of the same pass
-# (same date and orbit), taken from the same grown area: same tie points, same registration - without
-# downloading, restoring and searching that area again. A block that finds none while other blocks of its
-# scene are still running waits for them (goes to the end of the queue).
+EXPAND_KM = None                           # growth per attempt; None = ROI_SIZE_KM (10)
+EXPAND_STEPS = 2
 SHARE_TIE_POINTS = True
 
-# BDC tile (with BDC_CLIP_TO_TILE = True): one WPM pass (~92 km wide) never covers a 105.6 km tile, so the scenes
-# of the closest dates that together cover the tile are proposed and mosaicked into ONE image of the tile. Each
-# extra scene is processed only where the higher-priority scenes do not reach (+5 km overlap). Choosing scenes
-# yourself (or SCENE_IDS) keeps one image per scene. SCENE_IDS = "mosaic" uses the proposal without asking.
+# ----- BDC tile mosaic (option 1 with BDC_CLIP_TO_TILE = True) -----
+# Each part of the tile comes from the image closest in time to the date of interest; older or newer images are
+# used only where no closer one has image, until the tile is covered. The dates are aligned onto each other.
 MOSAIC_DATES = True
-MOSAIC_MAX_DAYS = 16                       # largest gap between the first and last date of the mosaic
+MOSAIC_DATE = "2026-07-28"                 # date of interest "YYYY-MM-DD" (Sentinel-2 cube)
+MOSAIC_SEARCH_DAYS = 1095                  # farthest image allowed (days from the date)
+MOSAIC_SIDE = "before"                     # "both", "before" or "after" the date
+MOSAIC_FAR_DAYS = 60                       # warn when part of the tile is farther than this
+MOSAIC_ALIGN = True                        # align the dates (pixel values unchanged)
+MOSAIC_CLOUD_DAYS = 120                    # clouds of a closer date are replaced by a cloud-free image up to this many
+                                           # days from the date of interest; 0 = clouds do not change the plan
+MOSAIC_MIN_PATCH_KM2 = 2.0                 # smaller cloud replacements are not made (no patchwork of tiny pieces)
+CLOUD_MASK = "omnicloudmask"               # "omnicloudmask" (clouds, thin clouds, shadows) or "toa" (bright pixels)
+CLOUD_DEVICE = "auto"                      # omnicloudmask on "cuda" (~15 s per scene) or "cpu" (~5 min); auto = GPU
+CLOUD_BUFFER_M = 300.0                     # margin around clouds and shadows
+MOSAIC_DATE_MAP = True                     # _DATES.gpkg next to the image: one polygon per date of the mosaic
+# -----------------------------------------------------------------------------------------------
 
-DATE_START = "2026-01-01"                  # YYYY-MM-DD; None = 60 days before DATE_END
-DATE_END = "2026-08-31"                    # YYYY-MM-DD; None = today
-
-SCENE_IDS = "mosaic"                       # [] = ask | list of IDs | "all" | "latest" / "earliest" (one per tile)
+SCENE_IDS = "mosaic"                       # "mosaic" | [] = ask | list of IDs | "all" | "latest" | "earliest"
 
 GENERATE_RGB = True                        # 8-bit RGB
 GENERATE_NRGB = False                      # int16 NIR/R/G/B
 OUTPUT_FORMAT = "JP2"                      # "JP2" or "TIFF"
-KEEP_AUX_XML = True                        # False = delete the .aux.xml written next to the images (for JP2 it only
-                                           # holds "no-data = 0"; the pixel values are not affected)
-LOSSLESS = True                            # JP2 only
+KEEP_AUX_XML = True                        # .aux.xml next to the JP2 (holds no-data = 0)
+LOSSLESS = True                            # JP2
 JP2_QUALITY = 100                          # when LOSSLESS = False
-OUTPUT_CRS = None                          # None = scene CRS (UTM); e.g. "EPSG:4674"; "BDC" = Albers of
-                                           # the BDC grids, pixels aligned to the grid (and cut to BDC_TILE)
+OUTPUT_CRS = None                          # None = UTM of the scene; "EPSG:4674"; "BDC" = BDC Albers grid
 
-# Performance (None = auto-detect from the machine/container limits)
-MAX_CPUS = None                            # e.g. 32
-MAX_RAM_GB = None                          # e.g. 192
-PARALLEL_JOBS = None                       # dates (ROI mode) or blocks (full tile) at the same time
+# Performance (None = detected)
+MAX_CPUS = None
+MAX_RAM_GB = None
+PARALLEL_JOBS = None
 
 CONTRAST_STRETCH = 800
 ROI_BUFFER_KM = 2.0
 SAVE_THUMBNAILS = True
-SHOW_TCLT_OUTPUT = False                   # True = TCLT output also on screen (it always goes to the log)
+SHOW_TCLT_OUTPUT = False                   # TCLT output on screen too (always in the log)
 KEEP_TEMP = False
 CONTINUE_ON_ERROR = False
 
@@ -198,6 +195,9 @@ for _key, _value in {
     "GDAL_HTTP_VERSION": "2",
     "GDAL_HTTP_MAX_RETRY": "5",
     "GDAL_HTTP_RETRY_DELAY": "2",
+    "GDAL_HTTP_CONNECTTIMEOUT": "30",
+    "GDAL_HTTP_LOW_SPEED_TIME": "60",       # a connection stalled for 60 s is dropped and retried
+    "GDAL_HTTP_LOW_SPEED_LIMIT": "1",
     "VSI_CACHE": "TRUE",
     "VSI_CACHE_SIZE": str(64 * 1024 * 1024),
     "GDAL_CACHEMAX": str(int(min(8192, max(512, detect_ram_gb() * 1024 * 0.05)))),
@@ -397,16 +397,18 @@ def log(*args, to_file=True):
 # Process logs: every line of a `process` run goes to LOG_DIR/<image name>.log of the image it belongs
 # to (lines not tied to one image - settings, scene list, resources, summary - go to every log).
 # Lines are written as they happen, so the log is there even if the run is killed.
-_LOG = {"active": False, "files": {}, "names": {}, "start": {}, "global": [], "failed": False}
+_LOG = {"active": False, "files": {}, "names": {}, "start": {}, "global": [], "failed": False, "alias": {}}
 _LOG_LOCK = threading.Lock()
-LOGGED_SETTINGS = ("TCLT_HOME", "OUTPUT_DIR", "TEMP_DIR", "BDC_TILE", "BDC_GRID", "ROI_FILE", "ROI_LAT", "ROI_LON", "ROI_SIZE_KM",
-                   "PROCESS_ENTIRE_TILE", "BLOCK_SIZE_KM", "DATE_START", "DATE_END", "SCENE_IDS", "EXPAND_ON_FAIL",
+LOGGED_SETTINGS = ("TCLT_HOME", "OUTPUT_DIR", "TEMP_DIR", "CLOUD_DIR", "BDC_TILE", "BDC_TILES", "BDC_GRID", "ROI_FILE", "ROI_LAT", "ROI_LON", "ROI_SIZE_KM",
+                   "PROCESS_ENTIRE_TILE", "BLOCK_SIZE_KM", "MOSAIC_DATE", "MOSAIC_SEARCH_DAYS",
+                   "MOSAIC_SIDE", "MOSAIC_ALIGN", "MOSAIC_CLOUD_DAYS", "MOSAIC_MIN_PATCH_KM2", "CLOUD_MASK",
+                   "CLOUD_DEVICE", "CLOUD_BUFFER_M", "SCENE_IDS", "EXPAND_ON_FAIL",
                    "EXPAND_KM", "EXPAND_STEPS", "OUTPUT_FORMAT")
 
 
 def start_logs():
     with _LOG_LOCK:
-        _LOG.update(active=bool(LOG_DIR), files={}, names={}, start={}, failed=False, started=datetime.now())
+        _LOG.update(active=bool(LOG_DIR), files={}, names={}, start={}, failed=False, started=datetime.now(), alias={})
         _LOG["global"] = []
 
 
@@ -421,7 +423,7 @@ def _log_file(key):
         f = open(_log_path(key), "w", encoding="utf-8")
         f.write("WPM 1 m - process log\n")
         f.write("Started: {}\n".format(_LOG["started"].strftime("%Y-%m-%d %H:%M:%S")))
-        f.write("Script: {}\n".format(os.path.abspath(globals().get("__file__", "wpm_bdc.py"))))
+        f.write("Script: {}\n".format(os.path.abspath(globals().get("__file__", "wpm_download.py"))))
         for name in LOGGED_SETTINGS:
             f.write("  {} = {!r}\n".format(name, globals().get(name)))
         f.write("\n".join([""] + _LOG["global"] + [""]))
@@ -435,6 +437,7 @@ def _log_record(lines, key):
         return
     with _LOG_LOCK:
         try:
+            key = _LOG["alias"].get(key, key)            # mosaic: every scene writes to the mosaic's log
             if key is None:
                 _LOG["global"].extend(lines)
             else:
@@ -1088,9 +1091,31 @@ def load_roi(work_dir, quiet=False):
     return roi, path, area
 
 
+def mosaic_requested():
+    """BDC tile mosaic around a date of interest (SCENE_IDS = "mosaic", or [] = ask)."""
+    auto = isinstance(SCENE_IDS, str) and SCENE_IDS.strip().lower() == "mosaic"
+    return mosaic_mode() and (auto or not SCENE_IDS)
+
+
+def mosaic_date():
+    d = MOSAIC_DATE or globals().get("DATE_END") or datetime.now().strftime("%Y-%m-%d")
+    try:
+        return datetime.strptime(d, "%Y-%m-%d")
+    except ValueError:
+        raise PipelineError("MOSAIC_DATE / DATE_END must be YYYY-MM-DD (got {}).".format(d))
+
+
 def date_range():
-    end = DATE_END or datetime.now().strftime("%Y-%m-%d")
-    start = DATE_START or (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d")
+    if mosaic_requested():                       # around the date of interest
+        t, days = mosaic_date(), int(MOSAIC_SEARCH_DAYS)
+        side = str(MOSAIC_SIDE).strip().lower()
+        if side not in ("both", "before", "after"):
+            raise PipelineError('MOSAIC_SIDE must be "both", "before" or "after".')
+        start = t if side == "after" else t - timedelta(days=days)
+        end = t if side == "before" else min(datetime.now(), t + timedelta(days=days))
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+    end = globals().get("DATE_END") or datetime.now().strftime("%Y-%m-%d")
+    start = globals().get("DATE_START") or (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=60)).strftime("%Y-%m-%d")
     try:
         if datetime.strptime(end, "%Y-%m-%d") < datetime.strptime(start, "%Y-%m-%d"):
             raise PipelineError("DATE_END is before DATE_START.")
@@ -1185,6 +1210,8 @@ REGION_OPTIONS = {"tile": "option 1: BDC_TILE", "file": "option 2: ROI_FILE", "p
 
 def setting(name):
     """A region setting, or None when it is commented out (or set to None)."""
+    if name == "BDC_TILE" and not globals().get(name) and globals().get("BDC_TILES"):
+        return BDC_TILES[0]
     return globals().get(name)
 
 
@@ -2405,7 +2432,7 @@ def trim_cell(cell, core, min_side):
     return box(x0, y0, x1, y1)
 
 
-def tile_blocks(item, exclude=None):
+def tile_blocks(item, exclude=None, own=None, patch=None, given=None):
     """Full-tile mode: a grid of BLOCK_SIZE_KM squares over the scene footprint (clipped to the
     ROI_FILE polygon when set). Small slivers at the edges are merged into the neighbouring block,
     so the whole area is covered. Returns (crs, footprint, target, [{"core", "cell"}]):
@@ -2416,15 +2443,30 @@ def tile_blocks(item, exclude=None):
         area = area.intersection(roi_polygon())
     if area.is_empty:
         return None, None, None, []
+    # roi_polygon() takes _GEO_LOCK itself: read it before taking the lock
+    tile_poly = roi_polygon() if _MOSAIC.get("active") and MOSAIC_ALIGN and clip_to_area() else None
     with _GEO_LOCK:
         fp = gpd.GeoDataFrame({"id": [1]}, geometry=[footprint_of(by_tile)], crs=4326)
         crs = fp.estimate_utm_crs()
         fp = fp.to_crs(crs).geometry.iloc[0]
         target = gpd.GeoSeries([area], crs=4326).to_crs(crs).iloc[0]
+        if tile_poly is not None:
+            # mosaic: MOSAIC_EDGE_M beyond the tile, so that a date shifted onto the main one still reaches the
+            # tile edge; the final image is cut exactly to the tile
+            tile_utm = gpd.GeoSeries([tile_poly], crs=4326).to_crs(crs).iloc[0]
+            target = fp.intersection(tile_utm.buffer(MOSAIC_EDGE_M, join_style=2))
+        if own is not None and not own.is_empty:            # mosaic: only where the scene really has image data
+            target = target.intersection(gpd.GeoSeries([own], crs=4326).to_crs(crs).iloc[0].buffer(2000.0))
+        full = target
         if exclude is not None and not exclude.is_empty:    # mosaic: overlap MOSAIC_OVERLAP_M with the scenes before
             covered = gpd.GeoSeries([exclude], crs=4326).to_crs(crs).iloc[0].buffer(-MOSAIC_OVERLAP_M)
             target = target.difference(covered)
-            target = target if target.area > 0.5e6 else target.buffer(0).intersection(box(0, 0, 0, 0))
+        if given is not None and not given.is_empty:        # its clouds replaced by another date: not processed there
+            target = target.difference(gpd.GeoSeries([given], crs=4326).to_crs(crs).iloc[0].buffer(-MOSAIC_OVERLAP_M))
+        if patch is not None and not patch.is_empty:        # it replaces the clouds of a closer date: processed there
+            target = target.union(full.intersection(
+                gpd.GeoSeries([patch], crs=4326).to_crs(crs).iloc[0].buffer(MOSAIC_OVERLAP_M)))
+        target = target if target.area > 0.5e6 else target.buffer(0).intersection(box(0, 0, 0, 0))
     if target.is_empty:
         return None, None, None, []
     step = block_size_km() * 1000.0
@@ -2583,34 +2625,51 @@ GDAL_TYPE_NAMES = {"uint8": "Byte", "int8": "Int8", "uint16": "UInt16", "int16":
                    "int32": "Int32", "float32": "Float32", "float64": "Float64"}
 
 
-def mosaic_vrt(paths, dst):
+def mosaic_vrt(paths, dst, values=None, shifts=None):
     """Same result as mosaic(), as a VRT: no pixel is copied, the final export reads the blocks directly
     (saves writing and re-reading the whole scene image and its temporary disk). Later blocks are drawn
-    over earlier ones where they have data (0 = empty)."""
+    over earlier ones where they have data (0 = empty).
+    shifts: (columns, rows) per path, whole pixels added to its position (alignment of dates; values unchanged).
+    values: one per path -> a one-band UInt32 VRT whose pixel is the value of the path it comes from (where its
+    band 1 != 0), e.g. the date YYYYMMDD of each mosaic layer."""
     from xml.sax.saxutils import escape
     srcs = [rasterio.open(p) for p in paths]
     try:
         ref = srcs[0]
         rx, ry = ref.res
-        left, top = min(s.bounds.left for s in srcs), max(s.bounds.top for s in srcs)
-        right, bottom = max(s.bounds.right for s in srcs), min(s.bounds.bottom for s in srcs)
-        width, height = int(round((right - left) / rx)), int(round((top - bottom) / ry))
+        ox, oy = ref.transform.c, ref.transform.f
         places = []
-        for s in srcs:
-            col, row = (s.transform.c - left) / rx, (top - s.transform.f) / ry
+        for i, s in enumerate(srcs):
+            col, row = (s.transform.c - ox) / rx, (oy - s.transform.f) / ry
             if abs(col - round(col)) > 0.01 or abs(row - round(row)) > 0.01:
                 log("  Warning: {} is off the common pixel grid by ({:.2f}, {:.2f}) px".format(
                     os.path.basename(s.name), col - round(col), row - round(row)))
-            places.append((os.path.abspath(s.name), int(round(col)), int(round(row)), s.width, s.height))
+            dc, dr = shifts[i] if shifts else (0, 0)
+            places.append([os.path.abspath(s.name), int(round(col)) + int(dc), int(round(row)) + int(dr),
+                           s.width, s.height])
+        c0 = min(p[1] for p in places)
+        r0 = min(p[2] for p in places)
+        width = max(p[1] + p[3] for p in places) - c0
+        height = max(p[2] + p[4] for p in places) - r0
+        for p in places:
+            p[1] -= c0
+            p[2] -= r0
+        left, top = ox + c0 * rx, oy - r0 * ry
+
+        def source(p, band, extra=""):
+            return ('<ComplexSource><SourceFilename relativeToVRT="0">{}</SourceFilename><SourceBand>{}</SourceBand>'
+                    '<SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="{c}" yOff="{r}" xSize="{w}" '
+                    'ySize="{h}"/><NODATA>0</NODATA>{x}</ComplexSource>'.format(escape(p[0]), band, c=p[1], r=p[2],
+                                                                               w=p[3], h=p[4], x=extra))
         bands = []
-        for b in range(1, ref.count + 1):
-            sources = "".join(
-                '<ComplexSource><SourceFilename relativeToVRT="0">{}</SourceFilename><SourceBand>{}</SourceBand>'
-                '<SrcRect xOff="0" yOff="0" xSize="{w}" ySize="{h}"/><DstRect xOff="{c}" yOff="{r}" xSize="{w}" '
-                'ySize="{h}"/><NODATA>0</NODATA></ComplexSource>'.format(escape(p), b, c=c, r=r, w=w, h=h)
-                for p, c, r, w, h in places)
-            bands.append('<VRTRasterBand dataType="{}" band="{}"><NoDataValue>0</NoDataValue>{}</VRTRasterBand>'
-                         .format(GDAL_TYPE_NAMES[ref.dtypes[b - 1]], b, sources))
+        if values is not None:
+            bands.append('<VRTRasterBand dataType="UInt32" band="1"><NoDataValue>0</NoDataValue>{}</VRTRasterBand>'
+                         .format("".join(source(p, 1, "<ScaleOffset>{}</ScaleOffset><ScaleRatio>0</ScaleRatio>"
+                                                .format(int(v))) for p, v in zip(places, values))))
+        else:
+            for b in range(1, ref.count + 1):
+                bands.append('<VRTRasterBand dataType="{}" band="{}"><NoDataValue>0</NoDataValue>{}</VRTRasterBand>'
+                             .format(GDAL_TYPE_NAMES[ref.dtypes[b - 1]], b, "".join(source(p, b) for p in places)))
         text = ('<VRTDataset rasterXSize="{}" rasterYSize="{}"><SRS>{}</SRS><GeoTransform>{!r}, {!r}, 0, {!r}, 0, {!r}'
                 '</GeoTransform>{}</VRTDataset>').format(width, height, escape(ref.crs.to_wkt()), left, rx, top, -ry,
                                                         "".join(bands))
@@ -2809,24 +2868,36 @@ def cmd_check():
         ok = False
         log("  ERROR: {}".format(exc))
 
-    log("RESULT: {}".format("ready. Next: python wpm_bdc.py search" if ok else "fix the items above."))
+    log("RESULT: {}".format("ready. Next: python wpm_download.py search" if ok else "fix the items above."))
     return ok
 
 
 def print_scenes(scenes):
-    """Scene table. In area mode, "Area" = share of the area (BDC tile / ROI_FILE) the scene covers."""
+    """Scene table. In area mode, "Area" = share of the area (BDC tile / ROI_FILE) the scene covers and, when
+    measured on the images, "Cloud" = share of that part under clouds."""
     has_cover = any(s.get("cover") is not None for s in scenes)
-    log("{:>3}  {:<10}  {:<7}  {:>4}  {:>5}{}  {}".format("#", "Date", "Tile", "Days", "Cloud",
-                                                         "  {:>5}".format("Area") if has_cover else "", "ID"))
+    head = "{:>3}  {:<10}  {:<7}  {:>4}  {:>5}  {:>5}  {}" if has_cover else "{:>3}  {:<10}  {:<7}  {:>4}  {:>5}  {}"
+    log(head.format(*(["#", "Date", "Tile", "Days"] + (["Area"] if has_cover else []) + ["Cloud", "ID"])))
     for i, s in enumerate(scenes, start=1):
-        cloud = "N/A" if s["cloud"] is None else "{:.0f}%".format(float(s["cloud"]))
-        cover = "  {:>5}".format("{:.0f}%".format(100 * s["cover"])) if has_cover and s.get("cover") is not None else (
-            "  {:>5}".format("?") if has_cover else "")
-        log("{:>3}  {:<10}  {:<7}  {:>4}  {:>5}{}  {}".format(i, s["date"], s["tile"] or "?", s["days"], cloud, cover,
-                                                             s["id"]))
+        cloud = "N/A" if s.get("cloud") is None else "{:.0f}%".format(float(s["cloud"]))
+        cols = [i, s["date"], s["tile"] or "?", "{:+d}".format(s["dist"]) if "dist" in s else s["days"]]
+        if has_cover:
+            cols.append("?" if s.get("cover") is None else "{:.0f}%".format(100 * s["cover"]))
+        log(head.format(*(cols + [cloud, s["id"]])))
+    if any("dist" in s for s in scenes):
+        log("Days = days from the date of interest ({}).".format(mosaic_date().strftime("%Y-%m-%d")))
     if has_cover:
-        log("Area = share of the {} covered by the scene. Scenes under {:.0%} are not worth it; prefer >= {:.0%} "
-            "(one scene, or the scenes of one date together).".format(area_name(), MIN_SCENE_COVER, RECOMMENDED_COVER))
+        log("Area = share of the {} covered by the scene{}. Scenes under {:.0%} are not worth it; prefer >= {:.0%} "
+            "(one scene, or the scenes of one date together).".format(
+                area_name(), " (measured on the image: all 5 bands)" if any(s.get("grid") is not None for s in scenes)
+                else "", MIN_SCENE_COVER, RECOMMENDED_COVER))
+        if any(s.get("grid") is not None for s in scenes):
+            log("Cloud = share of the scene's part of the {} under clouds, thin clouds or shadows ({}, with {:g} m "
+                "around them); {}.".format(
+                    area_name(), "omnicloudmask" if str(CLOUD_MASK).lower() == "omnicloudmask" else
+                    "blue and NIR top-of-atmosphere reflectance > {:g} and {:g}".format(CLOUD_BLUE_TOA, CLOUD_NIR_TOA),
+                    CLOUD_BUFFER_M, "clouds of closer dates are replaced by cloud-free images up to {} days from "
+                    "the date".format(MOSAIC_CLOUD_DAYS) if MOSAIC_CLOUD_DAYS else "shown for information"))
 
 
 def save_thumbnails(scenes):
@@ -2951,7 +3022,9 @@ def coverage_warnings(chosen, scenes):
     return lines
 
 
-MOSAIC_OVERLAP_M = 5000.0                      # the STAC footprints reach ~3.9 km past the image data at row edges
+MOSAIC_OVERLAP_M = 5000.0                      # each date is processed this far into the dates before it
+MOSAIC_EDGE_M = 250.0                          # processed beyond the tile edge (room for the alignment shifts)
+MOSAIC_MAX_SHIFT_PX = 200                      # larger measured offsets between dates are not applied (warning)
 _MOSAIC = {"active": False}
 
 
@@ -2959,53 +3032,796 @@ def mosaic_mode():
     return bool(MOSAIC_DATES) and bool(bdc_tile()) and clip_to_area()
 
 
-def plan_mosaic(scenes):
-    """Dates (at most MOSAIC_MAX_DAYS apart) whose scenes together cover the most of the tile: most coverage,
-    then the shortest time span, then the fewest dates. Returns (scenes by priority, coverage, span days)."""
+# ---------------------------------------------------------------- mosaic planning: real image area and clouds
+# Bands read 1 pixel in 64 (~512 m). Image = all 5 bands have data (they start/end up to ~4 km apart along the
+# track). Clouds: omnicloudmask (clouds, thin clouds and shadows) on the red, green and NIR bands at 32 m; without
+# it, bright in blue and NIR (top-of-atmosphere reflectance).
+ANALYSIS_DECIMATION = 64
+ANALYSIS_CELLS = 400                    # analysis grid over the tile (105.6 km / 400 = 264 m cells)
+ANALYSIS_MARGIN = 8                     # grid cells beyond the tile
+ANALYSIS_ERODE = 2                      # covered = 2 cells (~530 m) inside the measured image area
+CLOUD_BLUE_TOA = 0.18                   # forest ~0.09, bright soil/towns < 0.16, thin cloud/haze > 0.18
+CLOUD_NIR_TOA = 0.22                    # (water and dark targets are excluded by NIR)
+WPM_ESUN = {"1": 1958.0, "4": 1045.0}   # exo-atmospheric irradiance, W/(m2 um), blue and NIR
+CLOUD_DECIMATION = 4                    # omnicloudmask input: the 8 m bands at 32 m (the model works at 10-50 m)
+CLOUD_CELL_SHARE = 0.10                 # a planning cell is cloudy when this share of it is cloud or shadow
+CLOUD_HOLE_KM2 = 25.0                   # clear holes inside a cloud up to this size are cloud (saturated cores)
+_ANALYSIS = {}                          # scene id -> analysis (kept for the run)
+_OCM = {"models": None, "device": None, "failed": None, "lock": threading.Lock()}
+
+
+def analysis_grid():
+    """(transform, shape, crs, inside mask) of the planning grid (BDC Albers), with a margin beyond the tile."""
     area = roi_polygon()
+    with _GEO_LOCK:
+        g = gpd.GeoSeries([area], crs=4326).to_crs(BDC_CRS).iloc[0]
+    x0, y0, x1, y1 = bdc_tile_bounds() if bdc_tile() else g.bounds
+    cell = max(x1 - x0, y1 - y0) / ANALYSIS_CELLS
+    # margin >= overlap + 1 km, or scenes would seem to end at the grid edge
+    pad = max(ANALYSIS_MARGIN, int(math.ceil((MOSAIC_OVERLAP_M + 1000.0) / cell))) * cell
+    x0, y0, x1, y1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
+    w, h = max(1, int(math.ceil((x1 - x0) / cell))), max(1, int(math.ceil((y1 - y0) / cell)))
+    transform = Affine(cell, 0, x0, 0, -cell, y1)
+    inside = geometry_mask([mapping(g)], out_shape=(h, w), transform=transform, invert=True)
+    return transform, (h, w), CRS.from_proj4(BDC_CRS), inside
+
+
+def _band_on_grid(item, band, grid, xml_text=None):
+    """One band, decimated, on the planning grid by its own geotransform: (has data, TOA reflectance or None)."""
+    with rasterio.open("/vsicurl/" + item["assets"][band]["href"]) as ds:
+        f = ANALYSIS_DECIMATION * (4 if band == "BAND0" else 1)        # the pan band has 4x the pixels
+        dn = ds.read(1, out_shape=(max(1, ds.height // f), max(1, ds.width // f)), resampling=Resampling.nearest)
+        transform = ds.transform * Affine.scale(ds.width / dn.shape[1], ds.height / dn.shape[0])
+        crs = ds.crs
+    gt, shape_, gcrs, _ = grid
+    if xml_text is None:
+        valid = np.zeros(shape_, dtype="uint8")
+        reproject((dn > 0).astype("uint8"), valid, src_transform=transform, src_crs=crs, dst_transform=gt,
+                  dst_crs=gcrs, src_nodata=0, dst_nodata=0, resampling=Resampling.nearest)
+        return valid > 0, None
+    b = band[-1]
+    elev = float(re.search(r"<elevation>\s*([-\d.]+)\s*</elevation>", xml_text).group(1))
+    cal = re.search(r"<absoluteCalibrationCoefficient>(.*?)</absoluteCalibrationCoefficient>", xml_text, re.S).group(1)
+    coef = float(re.search(r'name="{}">\s*([-\d.eE+]+)\s*<'.format(b), cal).group(1))
+    toa = np.where(dn > 0, math.pi * dn.astype("float32") * coef /
+                   (WPM_ESUN[b] * max(0.05, math.sin(math.radians(elev)))), -1.0).astype("float32")
+    out = np.full(shape_, -1.0, dtype="float32")
+    reproject(toa, out, src_transform=transform, src_crs=crs, dst_transform=gt, dst_crs=gcrs,
+              src_nodata=-1.0, dst_nodata=-1.0, resampling=Resampling.nearest)
+    return out >= 0, out
+
+
+def _ocm_models():
+    """omnicloudmask models, loaded once; None when not available."""
+    with _OCM["lock"]:
+        if _OCM["models"] is None and _OCM["failed"] is None:
+            try:
+                import torch
+                from omnicloudmask.cloud_mask import collect_models
+                dev = CLOUD_DEVICE if CLOUD_DEVICE != "auto" else ("cuda" if torch.cuda.is_available() else "cpu")
+                _OCM["device"] = torch.device(dev)
+                _OCM["models"] = collect_models(None, _OCM["device"], torch.float32, "hugging_face")
+                log("  Clouds: omnicloudmask on {}{}".format(dev, " (no GPU: ~5 min per scene)" if dev == "cpu" else ""))
+            except Exception as exc:
+                _OCM["failed"] = str(exc)
+                log("  Warning: omnicloudmask not available ({}); clouds measured by brightness instead.".format(exc))
+        return _OCM["models"]
+
+
+CLOUD_CLASSES = {1: "thick cloud", 2: "thin cloud", 3: "cloud shadow"}
+
+
+def cloud_dir():
+    return make_dir(full_path(CLOUD_DIR), "CLOUD_DIR")
+
+
+def _save_cloud_files(sid, cls, valid, transform, crs):
+    """CLOUD_DIR/<scene>_cloud.tif (0 clear, 1 thick cloud, 2 thin cloud, 3 shadow, 255 no image; 32 m) and
+    <scene>_cloud.gpkg (one polygon per class)."""
+    from rasterio.features import shapes as _shapes
+    tif = os.path.join(cloud_dir(), sid + "_cloud.tif")
+    tmp = tif + ".part.tif"
+    with rasterio.open(tmp, "w", driver="GTiff", width=cls.shape[1], height=cls.shape[0], count=1, dtype="uint8",
+                       crs=crs, transform=transform, nodata=255, compress="DEFLATE", tiled=True) as ds:
+        ds.write(np.where(valid, cls, 255).astype("uint8"), 1)
+    os.replace(tmp, tif)
+    m = valid & (cls > 0)
+    parts = {}
+    for g, v in _shapes(cls.astype("uint8"), mask=m, transform=transform):
+        parts.setdefault(int(v), []).append(shape(g))
+    if parts:
+        gpkg = os.path.join(cloud_dir(), sid + "_cloud.gpkg")
+        remove_partial(gpkg)
+        with _GEO_LOCK:
+            gpd.GeoDataFrame([{"class": k, "name": CLOUD_CLASSES.get(k, str(k)), "geometry": unary_union(v)}
+                              for k, v in sorted(parts.items())], geometry="geometry", crs=crs).to_file(
+                gpkg, layer="cloud_mask", driver="GPKG")
+
+
+def _ocm_classes(item):
+    """omnicloudmask classes of the scene at 32 m: (classes, valid, transform, crs). Read from CLOUD_DIR when
+    already computed (no download, no GPU); otherwise computed and saved there. Clear holes inside a cloud
+    (< CLOUD_HOLE_KM2: saturated cores the model can miss) are made thick cloud."""
+    from scipy import ndimage
+    sid = item["id"]
+    tif = os.path.join(cloud_dir(), sid + "_cloud.tif")
+    if os.path.isfile(tif):
+        with rasterio.open(tif) as ds:
+            a = ds.read(1)
+            return np.where(a == 255, 0, a), a != 255, ds.transform, ds.crs
+    models = _ocm_models()
+    if models is None:
+        return None
+    from omnicloudmask import predict_from_array
+    ref, stack = None, []
+    for band in ("BAND3", "BAND2", "BAND4"):                     # red, green, NIR
+        with rasterio.open("/vsicurl/" + item["assets"][band]["href"]) as ds:
+            dn = ds.read(1, out_shape=(max(1, ds.height // CLOUD_DECIMATION), max(1, ds.width // CLOUD_DECIMATION)),
+                         resampling=Resampling.nearest).astype("float32")
+            t = ds.transform * Affine.scale(ds.width / dn.shape[1], ds.height / dn.shape[0])
+            crs = ds.crs
+        if ref is None:
+            ref = (t, dn.shape, crs)
+            stack.append(dn)
+            continue
+        out = np.zeros(ref[1], "float32")
+        reproject(dn, out, src_transform=t, src_crs=crs, dst_transform=ref[0], dst_crs=ref[2], src_nodata=0,
+                  dst_nodata=0, resampling=Resampling.nearest)
+        stack.append(out)
+    arr = np.stack(stack)
+    valid = (arr > 0).all(axis=0)
+    arr[:, ~valid] = 0
+    with _OCM["lock"]:                                          # one scene at a time on the GPU
+        check_cancel()
+        cls = predict_from_array(arr, inference_device=_OCM["device"], mosaic_device=_OCM["device"],
+                                 custom_models=models, batch_size=4)[0].astype("uint8")
+    cloud = valid & (cls > 0)
+    holes = ndimage.binary_fill_holes(cloud) & ~cloud
+    lab, n = ndimage.label(holes)
+    if n:
+        size = ndimage.sum(holes, lab, range(1, n + 1)) * abs(ref[0].a) ** 2
+        cls[np.isin(lab, np.nonzero(size < CLOUD_HOLE_KM2 * 1e6)[0] + 1)] = 1
+    _save_cloud_files(sid, cls, valid, ref[0], ref[2])
+    return cls, valid, ref[0], ref[2]
+
+
+def _ocm_cloud_share(item, grid):
+    """Share of each planning-grid cell under clouds, thin clouds or shadows (-1 = no image), with
+    CLOUD_BUFFER_M around them; None when omnicloudmask is not available."""
+    from scipy import ndimage
+    got = _ocm_classes(item)
+    if got is None:
+        return None
+    cls, valid, transform, crs = got
+    ref = (transform, cls.shape, crs)
+    cloud = valid & (cls > 0)
+    px = abs(ref[0].a)
+    r = int(round(CLOUD_BUFFER_M / px))
+    if r > 0:
+        cloud = ndimage.binary_dilation(cloud, iterations=r) & valid
+    gt, shape_, gcrs, _ = grid
+    share = np.full(shape_, -1.0, "float32")
+    reproject(np.where(valid, cloud.astype("float32"), -1.0).astype("float32"), share, src_transform=ref[0],
+              src_crs=ref[2], dst_transform=gt, dst_crs=gcrs, src_nodata=-1.0, dst_nodata=-1.0,
+              resampling=Resampling.average)
+    return share
+
+
+def analyze_scene(item, grid):
+    """Scene on the planning grid: 0 = no image, 1 = image (all 5 bands), 2 = cloud. None if unreadable."""
+    sid = item["id"]
+    if sid in _ANALYSIS:
+        return _ANALYSIS[sid]
+    last = None
+    for attempt in range(3):
+        try:
+            check_cancel()
+            xml1 = requests.get(item["assets"]["BAND1_xml"]["href"], timeout=60).text
+            xml4 = requests.get(item["assets"]["BAND4_xml"]["href"], timeout=60).text \
+                if "BAND4_xml" in item["assets"] else xml1
+            v1, blue = _band_on_grid(item, "BAND1", grid, xml1)
+            v4, nir = _band_on_grid(item, "BAND4", grid, xml4)
+            valid = v1 & v4
+            for band in ("BAND0", "BAND2", "BAND3"):
+                if band in item["assets"]:
+                    valid &= _band_on_grid(item, band, grid)[0]
+            cloud = valid & (blue > CLOUD_BLUE_TOA) & (nir > CLOUD_NIR_TOA)
+            if str(CLOUD_MASK).lower() == "omnicloudmask":
+                try:
+                    share = _ocm_cloud_share(item, grid)
+                    if share is not None:
+                        cloud = valid & (share >= CLOUD_CELL_SHARE)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    log("  Warning: omnicloudmask failed on {} ({}); its clouds measured by brightness.".format(sid, exc))
+            code = np.where(valid, np.where(cloud, 2, 1), 0).astype("uint8")
+            _ANALYSIS[sid] = code                # also beyond the tile edge (margin of the grid)
+            return code
+        except Cancelled:
+            raise
+        except Exception as exc:
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    log("  Warning: cannot measure {} ({}); its STAC footprint is used instead.".format(sid, last))
+    return None
+
+
+def data_polygon(sc, grid):
+    """Measured image area of a scene (EPSG:4326); its STAC footprint if not measured."""
+    if sc.get("grid") is None:
+        return shape(sc["item"]["geometry"])
+    from rasterio.features import shapes as _shapes
+    gt, _, gcrs, _ = grid
+    m = (sc["grid"] > 0).astype("uint8")
+    polys = [shape(g) for g, v in _shapes(m, mask=m.astype(bool), transform=gt) if v == 1]
+    with _GEO_LOCK:
+        return gpd.GeoSeries([unary_union(polys)], crs=gcrs).to_crs(4326).iloc[0].buffer(0)
+
+
+def cloud_patch(sc, grid, given=False):
+    """Where the scene replaces the clouds of a closer date (given = True: where its own clouds are replaced by
+    another date), as an EPSG:4326 polygon, or None."""
+    assign, base, idx = _MOSAIC.get("assign"), _MOSAIC.get("base"), _MOSAIC.get("index", {})
+    if assign is None or sc.get("grid") is None or sc["date"] not in idx:
+        return None
+    from rasterio.features import shapes as _shapes
+    from scipy import ndimage
+    gt, _, gcrs, _ = grid
+    k = idx[sc["date"]]
+    own = ndimage.binary_erosion(sc["grid"] > 0, np.ones((3, 3), bool), iterations=ANALYSIS_ERODE)
+    m = (((base == k) & (assign != k) & (assign > 0)) if given else ((assign == k) & (base != k))) & own
+    m = m.astype("uint8")
+    if not m.any():
+        return None
+    polys = [shape(g) for g, v in _shapes(m, mask=m.astype(bool), transform=gt) if v == 1]
+    with _GEO_LOCK:
+        return gpd.GeoSeries([unary_union(polys)], crs=gcrs).to_crs(4326).iloc[0].buffer(0)
+
+
+def plan_mosaic(scenes):
+    """Scenes of the mosaic by priority: the dates closest to the date of interest first, each kept only where the
+    closer ones have no image. Where the closest image is cloudy, the closest cloud-free one within
+    MOSAIC_CLOUD_DAYS replaces it (pieces >= MOSAIC_MIN_PATCH_KM2). Measured from the closest date outwards,
+    until the tile is covered (and, within MOSAIC_CLOUD_DAYS, cloud-free). Returns (scenes, info)."""
+    from rasterio.features import rasterize
+    from scipy import ndimage
+    target = mosaic_date()
+    day = lambda d: datetime.strptime(d, "%Y-%m-%d")
+    for sc in scenes:
+        sc["dist"] = (day(sc["date"]) - target).days
+        sc["fp_cover"] = sc.get("cover")
     by = {}
     for sc in scenes:
-        by.setdefault(sc["date"], []).append(sc)
-    dates = sorted(by)
-    day = lambda d: datetime.strptime(d, "%Y-%m-%d")
-    span = lambda ds: (day(max(ds)) - day(min(ds))).days
-    cache = {}
+        if (sc.get("cover") or 0) > 0.0005:      # STAC footprint touches the tile
+            by.setdefault(sc["date"], []).append(sc)
+    dates = sorted(by, key=lambda d: (abs((day(d) - target).days), day(d) > target, d))
+    grid = analysis_grid()
+    gt, shape_, gcrs, inside = grid
+    _MOSAIC["grid"] = grid
+    n = max(1, int(inside.sum()))
+    structure = np.ones((3, 3), bool)
+    V, C = {}, {}
+    covered = np.zeros(shape_, bool)
+    clear = np.zeros(shape_, bool)                # covered cloud-free by a date within MOSAIC_CLOUD_DAYS
+    cloud_days = max(0, int(MOSAIC_CLOUD_DAYS or 0))
+    dist = lambda d: abs((day(d) - target).days)
+    measured = []
+    t0 = time.time()
+    log("Measuring the scenes from the closest date to {} outwards, until the tile is covered...".format(
+        target.strftime("%Y-%m-%d")))
+    i = 0
+    while i < len(dates) and ((inside & ~covered).any() or
+                              (cloud_days and dist(dates[i]) <= cloud_days and (inside & ~clear).any())):
+        batch = []                               # next dates, >= 12 scenes, measured in parallel
+        while i < len(dates) and (not batch or sum(len(by[d]) for d in batch) < 12):
+            batch.append(dates[i])
+            i += 1
+        todo = [sc for d in batch for sc in by[d]]
+        with ThreadPoolExecutor(min(12, len(todo))) as ex:
+            grids = list(ex.map(lambda sc: analyze_scene(sc["item"], grid), todo))
+        for sc, g in zip(todo, grids):
+            if g is None:                        # unreadable: STAC footprint, clouds unknown
+                with _GEO_LOCK:
+                    fp = gpd.GeoSeries([shape(sc["item"]["geometry"])], crs=4326).to_crs(gcrs).iloc[0]
+                g = rasterize([mapping(fp)], out_shape=shape_, transform=gt, fill=0, default_value=1, dtype="uint8")
+            else:
+                sc["grid"] = g
+                sc["cloud"] = 100.0 * float(((g == 2) & inside).sum()) / max(1, int(((g > 0) & inside).sum()))
+            sc["cover"] = float(((g > 0) & inside).sum()) / n
+            sc["measured"] = True
+        for d in batch:                          # in order of distance
+            v = np.zeros(shape_, bool)
+            c = np.zeros(shape_, bool)
+            for sc in by[d]:
+                g = sc.get("grid")
+                if g is None:
+                    with _GEO_LOCK:
+                        fp = gpd.GeoSeries([shape(sc["item"]["geometry"])], crs=4326).to_crs(gcrs).iloc[0]
+                    g = rasterize([mapping(fp)], out_shape=shape_, transform=gt, fill=0, default_value=1,
+                                  dtype="uint8")
+                v |= g > 0
+                c |= g == 2
+            V[d] = ndimage.binary_erosion(v, structure, iterations=ANALYSIS_ERODE) & inside
+            C[d] = c & V[d]
+            measured.append(d)
+            covered |= V[d]
+            if dist(d) <= cloud_days:
+                clear |= V[d] & ~C[d]
+    log("  {} scene(s) of {} date(s) measured in {:.0f} s".format(sum(len(by[d]) for d in measured), len(measured),
+                                                                 time.time() - t0))
+    idx = {d: k + 1 for k, d in enumerate(measured)}           # in order of distance
+    base = np.zeros(shape_, np.int32)                          # closest date with image
+    for d in measured:
+        base[(base == 0) & V[d]] = idx[d]
+    assign = base.copy()
+    if cloud_days:
+        pick = np.zeros(shape_, np.int32)                      # closest cloud-free date within MOSAIC_CLOUD_DAYS
+        for d in measured:
+            if dist(d) <= cloud_days:
+                pick[(pick == 0) & V[d] & ~C[d]] = idx[d]
+        swap = (pick > 0) & (pick != base)                     # = the closest image is cloudy there
+        min_cells = MOSAIC_MIN_PATCH_KM2 * 1e6 / (gt.a * gt.a)
+        for k in np.unique(pick[swap]):
+            lab, m = ndimage.label(swap & (pick == k), structure)
+            if m:
+                size = ndimage.sum(np.ones(shape_), lab, range(1, m + 1))
+                swap &= ~np.isin(lab, np.nonzero(size < min_cells)[0] + 1)
+        assign[swap] = pick[swap]
+    used, contrib = [], {}
+    for d in measured:
+        part = assign == idx[d]
+        if part.any():
+            used.append(d)
+            contrib[d] = (float(part.sum()) / n, 100.0 * float((part & C[d]).sum()) / max(1, int(part.sum())))
+    cloud_base = sum(float(((base == idx[d]) & C[d]).sum()) for d in measured) / n
+    taken = assign > 0
+    _MOSAIC.update(assign=assign, base=base, index=idx,
+                   scenes={d: sorted(sc["id"] for sc in by[d] if (sc.get("cover") or 0) > 0.0005) for d in measured})
+    for sc in scenes:
+        sc.setdefault("measured", False)
+    if not used:
+        return [], {"cover": 0.0, "dates": [], "contrib": {}, "cloud_pct": 0.0, "far": 0}
+    ordered = []
+    for d in used:
+        for sc in sorted(by[d], key=lambda x: -x["cover"]):
+            if sc["cover"] > 0.0005:
+                ordered.append(sc)
+    grid_date = max(used, key=lambda d: contrib[d][0])           # pixel grid of the mosaic
+    _MOSAIC["grid_scene"] = max(by[grid_date], key=lambda x: x["cover"])["id"]
+    cover = float(taken.sum()) / n
+    info = {"cover": cover, "dates": used, "contrib": contrib, "target": target.strftime("%Y-%m-%d"),
+            "far": max(abs((day(d) - target).days) for d in used), "grid_date": grid_date,
+            "cloud_pct": sum(contrib[d][0] * contrib[d][1] for d in used) / max(1e-9, cover),
+            "cloud_base_pct": 100.0 * cloud_base / max(1e-9, cover),
+            "replaced": float((assign != base).sum()) / n}
+    _MOSAIC["plan"] = info
+    return ordered, info
 
-    def cover(ds):
-        key = tuple(sorted(ds))
-        if key not in cache:
-            union = unary_union([shape(sc["item"]["geometry"]) for d in key for sc in by[d]])
-            cache[key] = union.intersection(area).area / area.area
-        return cache[key]
-    best = None
-    for anchor in dates:
-        chosen = [anchor]
-        while cover(chosen) < 0.999:
-            options = [d for d in dates if d not in chosen and span(chosen + [d]) <= int(MOSAIC_MAX_DAYS)]
-            gains = sorted(((cover(chosen + [d]), -span(chosen + [d]), d) for d in options), reverse=True)
-            if not gains or gains[0][0] - cover(chosen) < 0.005:
+
+def write_plan_map(path):
+    """<tile>_PLAN_DATES.gpkg: the planned part of each date (planning grid, ~264 m), before processing."""
+    from rasterio.features import shapes as _shapes
+    assign, idx, grid = _MOSAIC["assign"], _MOSAIC["index"], _MOSAIC["grid"]
+    contrib = (_MOSAIC.get("plan") or {}).get("contrib", {})
+    date_of = {k: d for d, k in idx.items()}
+    parts = {}
+    for g, v in _shapes(assign.astype(np.int32), mask=assign > 0, transform=grid[0]):
+        parts.setdefault(date_of[int(v)], []).append(shape(g))
+    recs = [{"date": d, "days": (datetime.strptime(d, "%Y-%m-%d") - mosaic_date()).days,
+             "scenes": ", ".join(_MOSAIC["scenes"].get(d, [])), "share_pct": round(100.0 * contrib[d][0], 3),
+             "cloud_pct": round(contrib[d][1], 1), "geometry": unary_union(geoms)}
+            for d, geoms in sorted(parts.items(), key=lambda kv: idx[kv[0]])]
+    remove_partial(path)
+    with _GEO_LOCK:
+        gdf = gpd.GeoDataFrame(recs, geometry="geometry", crs=grid[2])
+        gdf["area_km2"] = (gdf.geometry.area / 1e6).round(3)
+        gdf.to_file(path, layer="plan", driver="GPKG")
+    return path
+
+
+def cmd_clouds():
+    """Clouds and plan only (no TCLT): the cloud masks of the scenes go to CLOUD_DIR (reused by `process`) with
+    the planned dates of the tile (<tile>_PLAN_DATES.gpkg)."""
+    require_libs()
+    scenes = search_scenes()
+    if not scenes:
+        raise PipelineError("No scenes found in the period (see the closest dates above).")
+    select_scenes(scenes)
+    log("Saved: {}".format(write_plan_map(os.path.join(cloud_dir(), "{}_PLAN_DATES.gpkg".format(bdc_tile())))))
+
+
+def mosaic_name(ordered=None, dates=None):
+    """Image and log name: the date of the image closest to the date of interest (all dates go to the log)."""
+    if dates is None:
+        dates = (_MOSAIC.get("plan") or {}).get("dates") or sorted({s["date"] for s in (ordered or [])}) \
+            or [mosaic_date().strftime("%Y-%m-%d")]
+    return "CBERS_4A_WPM_{}_MOSAIC_L4".format(dates[0].replace("-", ""))
+
+
+def rename_log(key, name):
+    """Rename the log of `key`."""
+    if not _LOG["active"]:
+        return
+    with _LOG_LOCK:
+        try:
+            if key in _LOG["files"]:
+                old = _log_path(key)
+                _LOG["files"].pop(key).close()
+                _LOG["names"][key] = name
+                os.replace(old, _log_path(key))
+                _LOG["files"][key] = open(_log_path(key), "a", encoding="utf-8")
+            else:
+                _LOG["names"][key] = name
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- mosaic: alignment of the dates, exact cut
+ALIGN_WINDOW = 512                      # px (1 m): windows compared in the overlap of two dates
+ALIGN_MIN_AGREE = 6                     # windows that must agree (within 1 px) for a shift to be applied
+
+
+def _gradient(a):
+    """Gradient magnitude (robust to the radiometric differences between dates)."""
+    gx = np.zeros_like(a)
+    gy = np.zeros_like(a)
+    gx[:, 1:-1] = a[:, 2:] - a[:, :-2]
+    gy[1:-1, :] = a[2:, :] - a[:-2, :]
+    return np.hypot(gx, gy)
+
+
+_HANN = {}
+
+
+def phase_shift(ref, cand):
+    """(rows, cols, quality): whole-pixel move of `cand` onto `ref` (phase correlation of the gradients)."""
+    n = ref.shape[0]
+    if n not in _HANN:
+        h = np.hanning(n).astype("float32")
+        _HANN[n] = np.outer(h, h)
+    a = _gradient(ref) * _HANN[n]
+    b = _gradient(cand) * _HANN[n]
+    spec = np.fft.rfft2(a) * np.conj(np.fft.rfft2(b))
+    spec /= np.abs(spec) + 1e-9
+    corr = np.fft.irfft2(spec, s=a.shape)
+    r, c = np.unravel_index(int(np.argmax(corr)), corr.shape)
+    peak = corr[r, c]
+    masked = corr.copy()
+    for dr in range(-3, 4):
+        masked[(r + dr) % n, [(c + dc) % n for dc in range(-3, 4)]] = -np.inf
+    second = float(masked.max())
+    dr = r - n if r > n // 2 else r
+    dc = c - n if c > n // 2 else c
+    return int(dr), int(dc), float(peak / second) if second > 0 else 99.0
+
+
+def _processed_mask(key, tiles, grid):
+    """Planning-grid cells where the scene of `key` was processed: (image, cloud-free image)."""
+    from rasterio.features import rasterize
+    gt, shape_, gcrs, _ = grid
+    tile = tiles[key]
+    code = _ANALYSIS.get(tile["item"]["id"])
+    with _GEO_LOCK:
+        target = gpd.GeoSeries([tile["target"]], crs=tile["crs"]).to_crs(gcrs).iloc[0]
+    done = rasterize([mapping(target)], out_shape=shape_, transform=gt, fill=0, default_value=1, dtype="uint8") > 0
+    if code is None:
+        return done, done
+    return done & (code > 0), done & (code == 1)
+
+
+ALIGN_POINTS = 120                      # windows measured per scene in its overlap with the scenes before it
+ALIGN_TAPER_M = 8000.0                  # correction fades to 0 this far from the measured overlap
+
+
+def measure_offsets(ref_vrt, cand_path, ref_clear, cand_clear, grid):
+    """Offsets of the candidate onto the reference in up to ALIGN_POINTS windows of their cloud-free overlap:
+    (array of x, y, cols, rows in the planning-grid CRS, windows tried)."""
+    from scipy import ndimage
+    gt, shape_, gcrs, _ = grid
+    ok = ndimage.binary_erosion(ref_clear, iterations=2) & ndimage.binary_erosion(cand_clear, iterations=2)
+    rows, cols = np.nonzero(ok)
+    if len(rows) == 0:
+        return np.zeros((0, 4)), 0
+    stride = max(1, int(math.sqrt(len(rows) / (ALIGN_POINTS * 2.0))))       # spread over the whole overlap
+    keep = (rows % stride == 0) & (cols % stride == 0)
+    rows, cols = rows[keep], cols[keep]
+    order = np.random.default_rng(0).permutation(len(rows))
+    xs, ys = gt * (cols[order] + 0.5, rows[order] + 0.5)
+    half = ALIGN_WINDOW // 2
+    out, tried = [], 0
+    with rasterio.open(ref_vrt) as rds, rasterio.open(cand_path) as cds:
+        with _GEO_LOCK:
+            pts = gpd.GeoSeries(gpd.points_from_xy(xs, ys), crs=gcrs).to_crs(rds.crs)
+        for (gx, gy), p in zip(zip(xs, ys), pts):
+            if tried >= ALIGN_POINTS:
                 break
-            chosen.append(gains[0][2])
-        rank = (round(cover(chosen), 3), -span(chosen), -len(chosen), max(chosen))
-        if best is None or rank > best[0]:
-            best = (rank, chosen)
-    dates_by_priority = sorted(best[1], key=lambda d: -cover([d]))
-    ordered = [sc for d in dates_by_priority for sc in sorted(by[d], key=lambda x: -x["cover"]) if sc["cover"] > 0.001]
-    return ordered, cover(best[1]), span(best[1])
+            rc, rr = ~rds.transform * (p.x, p.y)
+            cc, cr = ~cds.transform * (p.x, p.y)
+            rw = Window(int(rc) - half, int(rr) - half, ALIGN_WINDOW, ALIGN_WINDOW)
+            cw = Window(int(cc) - half, int(cr) - half, ALIGN_WINDOW, ALIGN_WINDOW)
+            if min(rw.col_off, rw.row_off, cw.col_off, cw.row_off) < 0 or \
+                    rw.col_off + ALIGN_WINDOW > rds.width or rw.row_off + ALIGN_WINDOW > rds.height or \
+                    cw.col_off + ALIGN_WINDOW > cds.width or cw.row_off + ALIGN_WINDOW > cds.height:
+                continue
+            a = rds.read(window=rw).astype("float32")
+            b = cds.read(window=cw).astype("float32")
+            if (a == 0).all(axis=0).mean() > 0.002 or (b == 0).all(axis=0).mean() > 0.002:
+                continue                         # not fully inside both images
+            top = 0.9 * max(float(a.max()), float(b.max()))
+            if (a.min(axis=0) >= top).mean() > 0.05 or (b.min(axis=0) >= top).mean() > 0.05:
+                continue                         # saturated (cloud) patches
+            la, lb = a.mean(axis=0), b.mean(axis=0)
+            if la.std() < 1.0 or lb.std() < 1.0:
+                continue                         # no texture
+            tried += 1
+            dr, dc, q = phase_shift(la, lb)
+            if q >= 2.0:
+                out.append((gx, gy, dc, dr))
+    return np.array(out, dtype="float64").reshape(-1, 4), tried
 
 
-def mosaic_name(ordered):
-    dates = sorted({sc["date"].replace("-", "") for sc in ordered})
-    return "CBERS_4A_WPM_{}_MOSAIC_L4".format("-".join(dates) if len(dates) <= 3 else dates[0] + "-" + dates[-1])
+def offset_field(meas, grid):
+    """Smooth offset field (cols, rows per planning-grid cell): points > 2 px off the plane of their neighbours
+    (3 km) are dropped; the rest are interpolated (thin-plate spline with a linear term), clamped to the measured
+    range and faded out beyond ALIGN_TAPER_M. Returns (DX, DY, inliers); DX = None if too few points."""
+    from scipy import ndimage
+    from scipy.interpolate import RBFInterpolator
+    gt, shape_, _, _ = grid
+    cell = abs(gt.a)
+    if len(meas) < ALIGN_MIN_AGREE:
+        return None, None, meas
+    xy = meas[:, :2] / 1000.0                     # km
+    d = meas[:, 2:]
+    keep = np.ones(len(meas), bool)
+    for _ in range(2):
+        for i in range(len(meas)):
+            near = (np.hypot(*(xy - xy[i]).T) <= 3.0) & keep
+            near[i] = False
+            if near.sum() >= 4:
+                A = np.c_[np.ones(near.sum()), xy[near] - xy[i]]
+                coef, *_ = np.linalg.lstsq(A, d[near], rcond=None)
+                keep[i] = np.abs(d[i] - coef[0]).max() <= 2.0
+    good = meas[keep]
+    if len(good) < ALIGN_MIN_AGREE:
+        return None, None, good
+    rbf = RBFInterpolator(good[:, :2] / 1000.0, good[:, 2:], kernel="thin_plate_spline", degree=1,
+                          smoothing=float(len(good)) * 0.05)
+    cols, rows = ~gt * (good[:, 0], good[:, 1])
+    seed = np.zeros(shape_, bool)
+    seed[np.clip(rows.astype(int), 0, shape_[0] - 1), np.clip(cols.astype(int), 0, shape_[1] - 1)] = True
+    dist = ndimage.distance_transform_edt(~seed) * cell
+    near = dist <= 3 * ALIGN_TAPER_M
+    rr, cc = np.nonzero(near)
+    X, Y = gt * (cc + 0.5, rr + 0.5)
+    vals = rbf(np.c_[X, Y] / 1000.0)
+    lo, hi = good[:, 2:].min(axis=0), good[:, 2:].max(axis=0)
+    vals = np.clip(vals, lo, hi)
+    DX = np.zeros(shape_)
+    DY = np.zeros(shape_)
+    fade = np.exp(-(dist[near] / ALIGN_TAPER_M) ** 2)
+    DX[near] = vals[:, 0] * fade
+    DY[near] = vals[:, 1] * fade
+    return DX, DY, good
+
+
+def apply_offsets(src_path, DX, DY, grid, dst_path, threads):
+    """Copy of the layer with every pixel moved by the offset field (whole pixels: values unchanged)."""
+    from scipy import ndimage
+    gt, shape_, gcrs, _ = grid
+    with rasterio.open(src_path) as src:
+        W, H, T = src.width, src.height, src.transform
+        step = 256                                    # offset lattice (px), interpolated per pixel
+        lc = np.arange(0, W + step, step, dtype="float64")
+        lr = np.arange(0, H + step, step, dtype="float64")
+        LC, LR = np.meshgrid(lc, lr)
+        X, Y = T * (LC.ravel(), LR.ravel())
+        with _GEO_LOCK:
+            P = gpd.GeoSeries(gpd.points_from_xy(X, Y), crs=src.crs).to_crs(gcrs)
+        gc, gr = ~gt * (np.array(P.x), np.array(P.y))
+        coords = np.vstack([gr - 0.5, gc - 0.5])
+        LDX = ndimage.map_coordinates(DX, coords, order=1, mode="nearest").reshape(LC.shape)
+        LDY = ndimage.map_coordinates(DY, coords, order=1, mode="nearest").reshape(LC.shape)
+        margin = int(math.ceil(max(np.abs(LDX).max(), np.abs(LDY).max()))) + 2
+        profile = dict(driver="GTiff", width=W, height=H, count=src.count, dtype=src.dtypes[0], crs=src.crs,
+                       transform=T, nodata=0, tiled=True, blockxsize=512, blockysize=512, compress="ZSTD",
+                       zstd_level=1, bigtiff="YES", num_threads=str(max(1, threads)))
+        lock = threading.Lock()
+        local = threading.local()
+        rows_per = 256
+        with rasterio.open(dst_path, "w", **profile) as dst:
+            def part(r0):
+                if not hasattr(local, "src"):
+                    local.src = rasterio.open(src_path)
+                n = min(rows_per, H - r0)
+                a0, a1 = max(0, r0 - margin), min(H, r0 + n + margin)
+                block = local.src.read(window=Window(0, a0, W, a1 - a0))
+                fr = np.arange(r0, r0 + n, dtype="float64") / step
+                i0 = np.floor(fr).astype(int)
+                wr = (fr - i0).astype("float32")[:, None]
+                fc = np.arange(W, dtype="float64") / step
+                j0 = np.floor(fc).astype(int)
+                wc = (fc - j0).astype("float32")[None, :]
+                fields = []
+                for L in (LDX, LDY):
+                    Lf = L.astype("float32")
+                    lrow = Lf[i0] * (1 - wr) + Lf[i0 + 1] * wr                  # n x lattice columns
+                    fields.append(lrow[:, j0] * (1 - wc) + lrow[:, j0 + 1] * wc)  # n x W
+                dx, dy = fields
+                sr = np.rint(np.arange(r0, r0 + n, dtype="float32")[:, None] - dy).astype(np.int32)
+                sc = np.rint(np.arange(W, dtype="float32")[None, :] - dx).astype(np.int32)
+                del fields, dx, dy
+                ok = (sr >= a0) & (sr < a1) & (sc >= 0) & (sc < W)
+                out = np.zeros((block.shape[0], n, W), dtype=block.dtype)
+                out[:, ok] = block[:, sr[ok] - a0, sc[ok]]
+                with lock:
+                    dst.write(out, window=Window(0, r0, W, n))
+            starts = list(range(0, H, rows_per))
+            with ThreadPoolExecutor(max(1, min(6, threads))) as ex:
+                for i in range(0, len(starts), 12):
+                    list(ex.map(part, starts[i:i + 12]))
+    return dst_path, float(max(np.abs(LDX).max(), np.abs(LDY).max()))
+
+
+DATE_MAP_STEP = 16                      # date map sampled every 16 px (16 m) for the _DATES.gpkg
+
+
+def cut_to_tile(products, date_vrt, dest, threads, patches=()):
+    """Final images cut exactly to the tile (GeoTIFFs in `dest`) and, in the same pass, every pixel of the tile
+    checked: empty areas and share of each date. patches: cloud replacements drawn over the mosaic, each only
+    inside its polygon ({"geom", "paths": {kind: file}, "value"}, the closest date last).
+    Returns ({kind: tif}, report)."""
+    from scipy import ndimage
+    from shapely.geometry import Point
+    tile_poly = roi_polygon()
+    kinds = list(products)
+    srcs = {k: rasterio.open(p) for k, p in products.items()}
+    dsrc = rasterio.open(date_vrt)
+    try:
+        ref = srcs[kinds[0]]
+        t = ref.transform
+        with _GEO_LOCK:
+            geom = gpd.GeoSeries([tile_poly], crs=4326).to_crs(ref.crs).iloc[0]
+        inner = geom.buffer(-2 * abs(t.a))          # check: outermost 2 pixels ignored (edge rounding)
+        minx, miny, maxx, maxy = geom.bounds
+        c0, c1 = int(math.floor((minx - t.c) / t.a)), int(math.ceil((maxx - t.c) / t.a))
+        r0, r1 = int(math.floor((maxy - t.f) / t.e)), int(math.ceil((miny - t.f) / t.e))
+        W, H = c1 - c0, r1 - r0
+        out_t = Affine(t.a, 0, t.c + c0 * t.a, 0, t.e, t.f + r0 * t.e)
+        outs = {}
+        for k in kinds:
+            s = srcs[k]
+            path = os.path.join(dest, "cut_{}.tif".format(k))
+            outs[k] = rasterio.open(path, "w", driver="GTiff", width=W, height=H, count=s.count, dtype=s.dtypes[0],
+                                    crs=s.crs, transform=out_t, nodata=0, tiled=True, blockxsize=512, blockysize=512,
+                                    compress="ZSTD", zstd_level=1, bigtiff="YES", num_threads=str(max(1, threads)))
+        rows = 512
+        coarse = 64
+        holes = np.zeros((H // coarse + 1, W // coarse + 1), bool)
+        step = DATE_MAP_STEP
+        datemap = np.zeros(((H + step - 1) // step, (W + step - 1) // step), np.uint32)
+        counts = collections.Counter()
+        inner_px = [0]
+        lock = threading.Lock()
+        local = threading.local()
+
+        def window_of(ds, r, n):
+            """Read rows r..r+n of the output grid from `ds` (zeros outside it)."""
+            gc0 = int(round((out_t.c - ds.transform.c) / ds.transform.a))
+            gr0 = int(round((out_t.f - ds.transform.f) / ds.transform.e)) + r
+            out = np.zeros((ds.count, n, W), dtype=ds.dtypes[0])
+            a0, a1 = max(0, gc0), min(ds.width, gc0 + W)
+            b0, b1 = max(0, gr0), min(ds.height, gr0 + n)
+            if a1 > a0 and b1 > b0:
+                out[:, b0 - gr0:b1 - gr0, a0 - gc0:a1 - gc0] = ds.read(window=Window(a0, b0, a1 - a0, b1 - b0))
+            return out
+
+        def part(r):
+            if not hasattr(local, "srcs"):
+                local.srcs = {k: rasterio.open(p) for k, p in products.items()}
+                local.dsrc = rasterio.open(date_vrt)
+                local.patch = {}
+            n = min(rows, H - r)
+            wt = window_transform(Window(0, r, W, n), out_t)
+            inside = geometry_mask([mapping(geom)], out_shape=(n, W), transform=wt, invert=True)
+            core = geometry_mask([mapping(inner)], out_shape=(n, W), transform=wt, invert=True)
+            data = {k: window_of(local.srcs[k], r, n) for k in kinds}
+            dates = window_of(local.dsrc, r, n)[0]
+            band = box(out_t.c, out_t.f + (r + n) * out_t.e, out_t.c + W * out_t.a, out_t.f + r * out_t.e)
+            for j, pt in enumerate(patches):
+                if not band.intersects(pt["geom"]):
+                    continue
+                pm = geometry_mask([mapping(pt["geom"])], out_shape=(n, W), transform=wt, invert=True)
+                if not pm.any():
+                    continue
+                if j not in local.patch:
+                    local.patch[j] = {k: rasterio.open(pt["paths"][k]) for k in kinds}
+                pdata = {k: window_of(local.patch[j][k], r, n) for k in kinds}
+                m = pm & (pdata[kinds[0]] != 0).any(axis=0)
+                for k in kinds:
+                    data[k][:, m] = pdata[k][:, m]
+                dates[m] = pt["value"]
+            for k in kinds:
+                data[k][:, ~inside] = 0
+            dates[~inside] = 0
+            vals, cnt = np.unique(dates[core], return_counts=True)
+            empty = core & (data[kinds[0]] == 0).all(axis=0)
+            with lock:
+                inner_px[0] += int(core.sum())
+                counts.update(dict(zip(vals.tolist(), cnt.tolist())))
+                if empty.any():
+                    zr, zc = np.nonzero(empty)
+                    holes[(zr + r) // coarse, zc // coarse] = True
+                sub = dates[::step, ::step]
+                datemap[r // step:r // step + sub.shape[0]] = sub
+                for k in kinds:
+                    outs[k].write(data[k], window=Window(0, r, W, n))
+
+        starts = list(range(0, H, rows))
+        with ThreadPoolExecutor(max(1, min(6, threads))) as ex:
+            for i in range(0, len(starts), 12):           # bounded memory
+                list(ex.map(part, starts[i:i + 12]))
+        for k in kinds:
+            outs[k].close()
+        total = max(1, inner_px[0])
+        empty_px = counts.pop(0, 0)
+        spots = []
+        lab, nlab = ndimage.label(holes, structure=np.ones((3, 3)))
+        for sl in ndimage.find_objects(lab)[:20]:
+            rr, cc = (sl[0].start + sl[0].stop) / 2.0 * coarse, (sl[1].start + sl[1].stop) / 2.0 * coarse
+            x, y = out_t * (cc, rr)
+            with _GEO_LOCK:
+                pt = gpd.GeoSeries([Point(x, y)], crs=ref.crs).to_crs(4326).iloc[0]
+            spots.append((pt.x, pt.y))
+        report = {"cover": 1.0 - empty_px / total, "empty_km2": empty_px * abs(t.a * t.e) / 1e6, "holes": nlab,
+                  "spots": spots, "counts": dict(counts), "total": total, "datemap": datemap,
+                  "datemap_transform": out_t * Affine.scale(step), "crs": ref.crs}
+        return {k: os.path.join(dest, "cut_{}.tif".format(k)) for k in kinds}, report
+    finally:
+        for s in srcs.values():
+            s.close()
+        dsrc.close()
+
+
+def write_date_map(rep, tiles, keys, path):
+    """_DATES.gpkg: one polygon per date of the mosaic (from the date of every 16th pixel), with its scenes, days
+    from the date of interest, share of the tile and clouds."""
+    from rasterio.features import shapes as _shapes
+    dm = rep["datemap"].astype(np.int32)                       # YYYYMMDD fits int32
+    parts = {}
+    for g, v in _shapes(dm, mask=dm > 0, transform=rep["datemap_transform"]):
+        parts.setdefault(int(v), []).append(shape(g))
+    contrib = (_MOSAIC.get("plan") or {}).get("contrib", {})
+    recs = []
+    for v, geoms in sorted(parts.items()):
+        d = "{}-{}-{}".format(str(v)[:4], str(v)[4:6], str(v)[6:])
+        recs.append({"date": d, "days": (datetime.strptime(d, "%Y-%m-%d") - mosaic_date()).days,
+                     "scenes": ", ".join(sorted({tiles[k]["item"]["id"] for k in keys if tiles[k]["date"] == d})),
+                     "share_pct": round(100.0 * rep["counts"].get(v, 0) / rep["total"], 3),
+                     "cloud_pct": round(contrib[d][1], 1) if d in contrib else None,
+                     "geometry": unary_union(geoms)})
+    remove_partial(path)
+    with _GEO_LOCK:
+        gdf = gpd.GeoDataFrame(recs, geometry="geometry", crs=rep["crs"])
+        gdf["area_km2"] = (gdf.geometry.area / 1e6).round(3)
+        gdf.to_file(path, layer="dates", driver="GPKG")
+    return path
 
 
 def finish_mosaic(order, tiles, threads):
-    """All scenes of the mosaic done: one image of the tile. The grid is the main scene's; the other scenes are
-    put on it by nearest neighbour (pixel values unchanged); where scenes overlap, the higher priority wins."""
+    """One image of the tile from all its scenes: on one pixel grid (nearest neighbour), aligned onto each other,
+    the closest date on top, cut exactly to the tile and checked pixel by pixel."""
     dest = new_work_dir("mosaic_")
     try:
         layers = {}                              # kind -> [file] by priority
-        ref = None
+        meta = {}                                # kind -> [key] of those files
+        # the grid of the mosaic: the scene that gives most of the tile
+        grid_key = next((k for k in order if tiles[k]["item"]["id"] == _MOSAIC.get("grid_scene")
+                         and any("error" not in r for r in tiles[k]["results"])), None) or \
+            next(k for k in order if any("error" not in r for r in tiles[k]["results"]))
+        first = next(r for r in tiles[grid_key]["results"] if "error" not in r)
+        with rasterio.open(first.get("RGB") or first.get("NRGB")) as s0:
+            ref = (s0.crs, s0.transform)
         for key in order:
             done = [r for r in tiles[key]["results"] if "error" not in r]
             for kind in ("NRGB", "RGB"):
@@ -3035,17 +3851,133 @@ def finish_mosaic(order, tiles, threads):
                                                  TILED="YES", BIGTIFF="YES", NUM_THREADS=str(max(1, threads)))
                         vrt = out
                 layers.setdefault(kind, []).append(vrt)
+                meta.setdefault(kind, []).append(key)
         if not layers:
             raise PipelineError("Mosaic: no scene produced an image.")
-        # later sources are drawn over earlier ones: lowest priority first
+        kind0 = "RGB" if "RGB" in layers else next(iter(layers))
+        keys = meta[kind0]
+        label = lambda k: "{} {}".format(tiles[k]["date"], tile_of(tiles[k]["item"]) or tiles[k]["item"]["id"])
+        # ---- alignment: every scene onto the scenes already placed (smooth offset field, nearest neighbour)
+        grid = _MOSAIC.get("grid")
+        px = abs(ref[1].a)
+        if MOSAIC_ALIGN and len(keys) > 1 and grid is not None:
+            t0 = time.time()
+            log("Aligning the scenes onto {}, the closest to the date (offsets measured in {:g} m windows of the "
+                "cloud-free overlaps; pixels moved by nearest neighbour, values unchanged)...".format(
+                    label(keys[0]), ALIGN_WINDOW * px))
+            masks = {k: _processed_mask(k, tiles, grid) for k in keys}
+            # in priority order: each scene overlaps the ones before it by MOSAIC_OVERLAP_M
+            align_order = list(range(len(keys)))
+            for step in range(1, len(align_order)):
+                check_cancel()
+                i = align_order[step]
+                k = keys[i]
+                placed = sorted(align_order[:step])          # by priority
+                ref_clear = np.zeros(grid[1], bool)
+                taken = np.zeros(grid[1], bool)
+                for j in placed:                 # what the reference shows: the highest priority with image
+                    img, clear = masks[keys[j]]
+                    ref_clear |= clear & ~taken
+                    taken |= img
+                ref_vrt = mosaic_vrt([layers[kind0][j] for j in placed][::-1],
+                                     os.path.join(dest, "align_ref_{}.vrt".format(i)))
+                meas, tried = measure_offsets(ref_vrt, layers[kind0][i], ref_clear, masks[k][1], grid)
+                DX, DY, good = offset_field(meas, grid)
+                if DX is None:
+                    log("  {}: not corrected - only {} reliable measurement(s) in {} window(s) of its overlap".format(
+                        label(k), len(good), tried))
+                    continue
+                mags = np.hypot(good[:, 2], good[:, 3])
+                if mags.max() > MOSAIC_MAX_SHIFT_PX:
+                    log("  {}: not corrected - offsets up to {:.0f} px measured (> MOSAIC_MAX_SHIFT_PX = {})".format(
+                        label(k), mags.max(), MOSAIC_MAX_SHIFT_PX))
+                    continue
+                if np.percentile(mags, 90) < 0.5:
+                    log("  {}: already aligned ({} windows, offsets < 1 px)".format(label(k), len(good)))
+                    continue
+                original = {kind: layers[kind][meta[kind].index(k)] for kind in layers}
+                current = dict(original)
+                best = None                      # (share within 1 px, files, residuals)
+                passes = 0
+                while True:
+                    passes += 1
+                    for kind in layers:
+                        out = os.path.join(dest, "aligned_{}_{}_{}.tif".format(kind, i, passes))
+                        current[kind] = apply_offsets(current[kind], DX, DY, grid, out, threads)[0]
+                    after, _ = measure_offsets(ref_vrt, current[kind0], ref_clear, masks[k][1], grid)
+                    res = np.hypot(after[:, 2], after[:, 3]) if len(after) else np.zeros(0)
+                    share = float((res <= 1.5).mean()) if len(res) else 0.0
+                    if best is None or share > best[0]:
+                        best = (share, dict(current), res)
+                    if share >= 0.9 or passes >= 3:
+                        break
+                    DX, DY, g2 = offset_field(after, grid)   # refine with what is left
+                    if DX is None:
+                        break
+                share, chosen, res = best
+                for kind in layers:
+                    layers[kind][meta[kind].index(k)] = chosen[kind]
+                log("  {}: offsets {:.1f} to {:.1f} m (median {:.1f} m) from {} of {} windows -> corrected{}; after: "
+                    "{:.0%} of {} windows within 1 px (median residual {:.1f} m)".format(
+                        label(k), mags.min() * px, mags.max() * px, np.median(mags) * px, len(good), tried,
+                        "" if passes == 1 else " ({} passes)".format(passes), share, len(res),
+                        float(np.median(res)) * px if len(res) else float("nan")))
+                if share < 0.8:
+                    log("  WARNING: {} could only be partly aligned ({:.0%} of the windows within 1 px; clouds or "
+                        "changes on the ground between the dates) - check its seams.".format(label(k), share))
+            log("  alignment done in {:.0f} s".format(time.time() - t0))
+        # ---- final layers (lowest priority first: later sources are drawn over earlier ones)
         products = {kind: mosaic_vrt(paths[::-1], os.path.join(dest, "mosaic_{}.vrt".format(kind)))
                     for kind, paths in layers.items()}
-        tile_poly = roi_polygon()                # takes _GEO_LOCK itself: call it outside the lock
-        with _GEO_LOCK:
-            tile_m2 = gpd.GeoSeries([tile_poly], crs=4326).to_crs(ref[0]).iloc[0].area
-        filled = sum(r["_stats"][0] for key in order for r in tiles[key]["results"] if r.get("_stats"))
-        log("Mosaic coverage: ~{:.2%} of the tile has image data".format(min(1.0, filled / tile_m2)))
-        return export_products(products, mosaic_name([{"date": tiles[k]["date"]} for k in order]), threads)
+        date_vrt = mosaic_vrt(layers[kind0][::-1], os.path.join(dest, "mosaic_DATE.vrt"),
+                              values=[int(tiles[k]["date"].replace("-", "")) for k in keys][::-1])
+        patches = []                             # cloud replacements, drawn over the mosaic (the closest date last)
+        for k in keys[::-1]:
+            pg = tiles[k].get("patch")
+            if pg is None or pg.is_empty:
+                continue
+            with _GEO_LOCK:
+                g = gpd.GeoSeries([pg], crs=4326).to_crs(ref[0]).iloc[0]
+            if grid is not None:
+                g = g.simplify(abs(grid[0].a) / 2.0, preserve_topology=True)
+            patches.append({"geom": g, "value": int(tiles[k]["date"].replace("-", "")),
+                            "paths": {kind: layers[kind][meta[kind].index(k)] for kind in layers}})
+        if patches:
+            log("Cloud replacements: {} scene(s) drawn over the clouds of closer dates".format(len(patches)))
+        t0 = time.time()
+        cut, rep = cut_to_tile(products, date_vrt, dest, threads, patches)
+        log("Mosaic cut to the tile and checked pixel by pixel in {:.0f} s: {:.4%} of the tile has image{}".format(
+            time.time() - t0, rep["cover"], "" if not rep["holes"] else
+            " - {} empty area(s), {:.3f} km2:".format(rep["holes"], rep["empty_km2"])))
+        for lon, lat in rep["spots"]:
+            log("  empty area near lon {:.5f}, lat {:.5f}".format(lon, lat))
+        plan = _MOSAIC.get("plan") or {}
+        for code, px in sorted(rep["counts"].items(), key=lambda kv: -kv[1]):
+            d = "{}-{}-{}".format(str(code)[:4], str(code)[4:6], str(code)[6:])
+            log("  {} ({:+4d} days)  {:7.3%} of the tile{}".format(
+                d, (datetime.strptime(d, "%Y-%m-%d") - mosaic_date()).days, px / rep["total"],
+                "   cloud ~{:.1f}% of that part".format(plan["contrib"][d][1]) if d in plan.get("contrib", {}) else ""))
+        planned = (_MOSAIC.get("plan") or {}).get("dates") or []
+        used = [d for d in planned if rep["counts"].get(int(d.replace("-", "")), 0) > 0]
+        name = mosaic_name(order)
+        if planned and used != planned:
+            log("Dates without any pixel in the final image (not used): {}".format(
+                ", ".join(d for d in planned if d not in used)))
+        if used:
+            log("Dates of this mosaic, closest to {} first: {}".format(
+                mosaic_date().strftime("%Y-%m-%d"), ", ".join(
+                    "{} ({:+d} days)".format(d, (datetime.strptime(d, "%Y-%m-%d") - mosaic_date()).days) for d in used)))
+        if used and planned and used[0] != planned[0]:   # the closest planned date ended up with no pixel
+            name = mosaic_name(dates=used)
+            rename_log(mosaic_name(order) + name_suffix(), name + name_suffix())
+        outputs = export_products(cut, name, threads)
+        if MOSAIC_DATE_MAP:
+            try:
+                log("Saved: {}".format(write_date_map(rep, tiles, keys, os.path.join(
+                    output_dir(), name + name_suffix() + "_DATES.gpkg"))))
+            except Exception as exc:
+                log("Warning: the date map could not be written ({})".format(exc))
+        return outputs
     finally:
         drop_work_dir(dest)
 
@@ -3053,17 +3985,40 @@ def finish_mosaic(order, tiles, threads):
 def select_scenes(scenes):
     _MOSAIC["active"] = False
     auto = isinstance(SCENE_IDS, str) and SCENE_IDS.strip().lower() == "mosaic"
-    if mosaic_mode() and (auto or not SCENE_IDS) and scenes and scenes[0].get("cover") is not None:
-        ordered, cov, span = plan_mosaic(scenes)
-        print_scenes(scenes)
-        log("Mosaic proposal for {}: {:.1%} of the tile with {} scene(s) of {} date(s) over {} day(s):".format(
-            area_name(), cov, len(ordered), len({s["date"] for s in ordered}), span))
-        for i, sc in enumerate(ordered, start=1):
-            log("  {}. {}  {}  ({:.0%} of the tile){}".format(i, sc["date"], sc["tile"], sc["cover"],
-                                                         "  <- main scene (its grid)" if i == 1 else ""))
-        if cov < 0.995:
-            log("  WARNING: no combination within MOSAIC_MAX_DAYS = {} covers the whole tile; widen the dates or "
-                "MOSAIC_MAX_DAYS.".format(MOSAIC_MAX_DAYS))
+    if mosaic_requested() and scenes and scenes[0].get("cover") is not None:
+        _MOSAIC["grid"] = None
+        ordered, info = plan_mosaic(scenes)
+        shown = [s for s in scenes if s.get("measured")]
+        print_scenes(shown)
+        if len(shown) < len(scenes):
+            log("({} other scene(s), farther from {}, were not needed.)".format(len(scenes) - len(shown),
+                                                                          info.get("target", "")))
+        if not ordered:
+            raise PipelineError("No scene with image data in {}.".format(area_name()))
+        log("Mosaic of {} around {} (MOSAIC_SIDE = {}): {:.2%} of the tile from {} date(s), the farthest {} day(s) "
+            "away (clouds ~{:.1f}% of the tile):".format(area_name(), info["target"], MOSAIC_SIDE, info["cover"],
+                                                       len(info["dates"]), info["far"], info["cloud_pct"]))
+        for d in info["dates"]:
+            adds, cloud = info["contrib"][d]
+            dist = (datetime.strptime(d, "%Y-%m-%d") - mosaic_date()).days
+            names = ", ".join(sc["tile"] or "?" for sc in ordered if sc["date"] == d)
+            log("  {} ({:+4d} days)  {:7.2%} of the tile   cloud {:4.1f}%   {}{}".format(
+                d, dist, adds, cloud, names, "   <- grid of the mosaic" if d == info["grid_date"] else ""))
+        if MOSAIC_CLOUD_DAYS:
+            log("  Clouds: {:.1f}% of the tile with the closest images, {:.1f}% after replacing them with cloud-free "
+                "images up to {} days from {} ({:.2%} of the tile replaced).".format(
+                    info["cloud_base_pct"], info["cloud_pct"], MOSAIC_CLOUD_DAYS, info["target"], info["replaced"]))
+        far = [(d, adds) for d, (adds, _) in info["contrib"].items()
+               if abs((datetime.strptime(d, "%Y-%m-%d") - mosaic_date()).days) > MOSAIC_FAR_DAYS]
+        if far:
+            log("  WARNING: {:.2%} of the tile comes from images more than {} days from {} (the farthest {} days: {}). "
+                "The satellite revisits every 31 days, but the catalog has no closer image of those parts of the tile "
+                "(passes not acquired or not processed to L4). To leave them empty instead, lower "
+                "MOSAIC_SEARCH_DAYS.".format(sum(a for _, a in far), MOSAIC_FAR_DAYS, info["target"], info["far"],
+                                             ", ".join(d for d, _ in far)))
+        if info["cover"] < 0.9995:
+            log("  WARNING: within {} days of {} the images cover only {:.2%} of the tile; raise MOSAIC_SEARCH_DAYS "
+                "(or MOSAIC_SIDE = \"both\").".format(MOSAIC_SEARCH_DAYS, info["target"], info["cover"]))
         use = auto
         if not auto:
             if not sys.stdin.isatty() and not in_jupyter():
@@ -3163,16 +4118,20 @@ def cmd_process():
     if area_mode():
         for sc in chosen:
             exclude = covered if _MOSAIC["active"] else None
-            crs, fp, target, blocks = tile_blocks(sc["item"], exclude)
-            if _MOSAIC["active"]:
-                shp = shape(sc["item"]["geometry"])
+            own = data_polygon(sc, _MOSAIC.get("grid")) if _MOSAIC["active"] and sc.get("grid") is not None else None
+            patch = cloud_patch(sc, _MOSAIC.get("grid")) if _MOSAIC["active"] else None
+            given = cloud_patch(sc, _MOSAIC.get("grid"), given=True) if _MOSAIC["active"] else None
+            crs, fp, target, blocks = tile_blocks(sc["item"], exclude, own, patch, given)
+            if _MOSAIC["active"]:                # real image area (not the STAC footprint) of the scenes before
+                shp = own if own is not None else shape(sc["item"]["geometry"])
                 covered = shp if covered is None else covered.union(shp)
             if not blocks:
-                log("{}: outside the area ({}) - skipped".format(sc["id"], area_label()))
+                log("{}: {} - skipped".format(sc["id"], "nothing left to add (the scenes before it cover its part)"
+                                               if exclude is not None else "outside the area ({})".format(area_label())))
                 continue
             key = sc["id"] + name_suffix()       # log/unit key (one log per output image)
             tiles[key] = {"item": sc["item"], "dest": new_work_dir("tile_"), "results": [], "total": len(blocks),
-                          "target": target, "crs": crs, "deferred": [], "date": sc["date"]}
+                          "target": target, "crs": crs, "deferred": [], "date": sc["date"], "patch": patch}
             order.append(key)
             sides = [math.sqrt(b["cell"].area) / 1000.0 for b in blocks]
             log("{} {}: {} block(s), ~{:.1f}-{:.1f} km{}".format(sc["date"], sc["tile"], len(blocks), min(sides),
@@ -3186,6 +4145,10 @@ def cmd_process():
                                       process_block(item, tclt, t, *b))})
         if not units:
             raise PipelineError("No selected scene intersects the area ({}).".format(area_label()))
+        if _MOSAIC["active"]:                    # one log for the whole mosaic (scene lines keep their tag)
+            name = mosaic_name(order)
+            with _LOG_LOCK:                       # named like the mosaic image (with the BDC tile)
+                _LOG["alias"].update({k: name + name_suffix() for k in order + [name]})
         px = max(u["px"] for u in units)
         disk = px * DISK_BYTES_PER_PAN_PIXEL / 1024 ** 3
         log("{} scene(s), {} block(s) in total".format(len(tiles), len(units)))
@@ -3296,7 +4259,7 @@ def cmd_process():
         finisher.shutdown(wait=True)
         if _MOSAIC["active"] and order:
             ok = [k for k in order if k not in failed]
-            name = mosaic_name([{"date": tiles[k]["date"]} for k in order])
+            name = mosaic_name(order)
             with log_key(name):
                 _TLS.tag = name
                 if len(ok) < len(order):
@@ -3347,10 +4310,11 @@ def main(argv=None):
     if argv is None:
         argv = [] if in_jupyter() else sys.argv[1:]     # Jupyter passes its own --f=... argument
     parser = argparse.ArgumentParser(description="WPM 1-meter spatial resolution (CBERS-4A)")
-    parser.add_argument("action", nargs="?", default=DEFAULT_ACTION, choices=["check", "search", "process"])
+    parser.add_argument("action", nargs="?", default=DEFAULT_ACTION, choices=["check", "search", "clouds", "process"])
     parser.add_argument("--tile", help="Brazil Data Cube tile hhhvvv, e.g. 034026 (region option 1; the "
                                        "ROI_FILE / ROI_LAT,ROI_LON of the configuration are then ignored)")
     parser.add_argument("--grid", help="BDC grid: BDC_SM_V2 (default, Sentinel-2 16D), BDC_MD_V2, BDC_LG_V2")
+    parser.add_argument("--date", help="date of interest of the tile mosaic, YYYY-MM-DD (MOSAIC_DATE)")
     args, _ = parser.parse_known_args([a for a in argv if not a.startswith("-f") and not a.startswith("--f=")])
     if args.tile:
         g = globals()
@@ -3359,6 +4323,10 @@ def main(argv=None):
         g["BDC_TILE"] = args.tile
     if args.grid:
         globals()["BDC_GRID"] = args.grid
+    if args.date:
+        globals()["MOSAIC_DATE"] = args.date
+    if args.action in ("process", "clouds") and not args.tile and BDC_TILES:
+        return run_tiles([str(t) for t in BDC_TILES], args.action)
     CANCEL.clear()
     if args.action == "process":
         start_logs()
@@ -3370,12 +4338,51 @@ def main(argv=None):
         cleanup_temp(remove_thumbnails=args.action == "process")
 
 
+def run_tiles(tile_list, action="process"):
+    """One mosaic (or, action "clouds", the clouds and plan) per BDC tile, one after the other; a failed tile does
+    not stop the others."""
+    results, t0 = [], time.time()
+    for n, tile in enumerate(tile_list, 1):
+        globals()["BDC_TILE"] = tile
+        _ROI_POLYGON.clear()
+        _ANALYSIS.clear()
+        _MOSAIC.clear()
+        _MOSAIC["active"] = False
+        log("\n===== BDC tile {} ({} of {}) =====".format(tile, n, len(tile_list)), to_file=False)
+        done = sorted(glob.glob(os.path.join(output_dir(), "*_MOSAIC_L4_{}_{}_*.jp2".format(
+            bdc_grid().replace("_V2", ""), tile))))
+        if action == "process" and SKIP_DONE_TILES and done:
+            log("Already done ({}) - skipped (SKIP_DONE_TILES = True)".format(os.path.basename(done[0])), to_file=False)
+            results.append((tile, "skipped", 0))
+            continue
+        CANCEL.clear()
+        if action == "process":
+            start_logs()
+        t1 = time.time()
+        try:
+            code = _run_action(action)
+        finally:
+            close_logs()
+            shutdown_product_pool()
+            cleanup_temp(remove_thumbnails=True)
+            gc.collect()
+        results.append((tile, {0: "ok", 130: "cancelled"}.get(code, "FAILED"), time.time() - t1))
+        if code == 130:
+            break
+    log("\n===== Summary ({:.1f} h) =====".format((time.time() - t0) / 3600.0), to_file=False)
+    for tile, status, sec in results:
+        log("  {}  {:<10} {}".format(tile, status, "{:.0f} min".format(sec / 60.0) if sec else ""), to_file=False)
+    return 0 if all(st in ("ok", "skipped") for _, st, _ in results) and len(results) == len(tile_list) else 1
+
+
 def _run_action(action):
     try:
         if action == "check":
             return 0 if cmd_check() else 1
         if action == "search":
             cmd_search()
+        elif action == "clouds":
+            cmd_clouds()
         else:
             cmd_process()
         return 0
