@@ -38,8 +38,4 @@ Remote Sensing of Environment, 322, 114694.
 
 ## Licença
 
-Este projeto é distribuído sob a licença GNU General Public License v3.0.
-
-Você é livre para usar, estudar, modificar e distribuir este software, desde 
-que mantenha os avisos de copyright e a licença original em qualquer cópia 
-ou trabalho derivado, conforme exigido pela GPL-3.0.
+Distribuído sob a [GNU General Public License v3.0](LICENSE.txt).
